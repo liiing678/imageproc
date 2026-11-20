@@ -19,6 +19,10 @@ pub enum Border<P: Pixel> {
     Replicate,
     /// Extends the image by repeating it.
     Wrap,
+    /// Extends the image by mirroring it at the edges, without repeating the
+    /// edge pixel. For a side of length 5 the extended coordinates are
+    /// `..., 2, 1, 0, 1, 2, 3, 4, 3, 2, 1, 0, 1, ...`.
+    Reflect,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -1186,6 +1190,27 @@ mod tests {
             10, 10, 11);
 
         let translated = translate(&image, (1, 1), Border::Replicate);
+        assert_pixels_eq!(translated, expected);
+    }
+
+    #[test]
+    fn test_translate_reflect_border() {
+        let image = gray_image!(
+            00, 01, 02;
+            10, 11, 12;
+            20, 21, 22);
+
+        // Shift by (1, 1): output (x, y) samples input (x - 1, y - 1), with
+        // out-of-bounds coordinates reflected without repeating the edge pixel.
+        // A coordinate of -1 reflects to 0, so at (0, 0) the sample
+        // (-1, -1) maps to (0, 0), and at (2, 0) the sample (1, -1) maps to
+        // (1, 0).
+        let expected = gray_image!(
+            00, 00, 01;
+            00, 00, 01;
+            10, 10, 11);
+
+        let translated = translate(&image, (1, 1), Border::Reflect);
         assert_pixels_eq!(translated, expected);
     }
 

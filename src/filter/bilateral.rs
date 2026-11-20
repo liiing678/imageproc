@@ -3,7 +3,8 @@
 use image::{GenericImage, Pixel};
 use num::cast::AsPrimitive;
 
-use crate::definitions::Image;
+use crate::definitions::{Image, border_coord};
+use crate::geometric_transformations::Border;
 
 /// A trait which provides a distance metric between two pixels based on their colors.
 ///
@@ -113,6 +114,46 @@ where
     <P as image::Pixel>::Subpixel: 'static,
     f32: From<P::Subpixel> + AsPrimitive<P::Subpixel>,
 {
+    bilateral_filter_with_border(
+        image,
+        radius,
+        spatial_sigma,
+        color_distance,
+        Border::Replicate,
+    )
+}
+
+/// Denoise an image while preserving edges using bilateral filtering, with
+/// boundary handling controlled by `border`.
+///
+/// See [`bilateral_filter`] for the meaning of the other arguments. Pixels
+/// outside of the image boundary are sampled according to `border` before the
+/// spatial and color weights are evaluated, so a [`Border::Constant`] extension
+/// pixel takes part in the weighted average just like any other sample.
+///
+/// # Panics
+///
+/// 1. If `image.width() > i32::MAX as u32`
+/// 2. If `image.height() > i32::MAX as u32`.
+/// 3. If `image.width() == 0`
+/// 4. If `image.height() == 0`
+/// 5. If `spatial_sigma <= 0`
+#[must_use = "the function does not modify the original image"]
+#[allow(clippy::doc_overindented_list_items)]
+pub fn bilateral_filter_with_border<I, P, C>(
+    image: &I,
+    radius: u8,
+    spatial_sigma: f32,
+    color_distance: C,
+    border: Border<P>,
+) -> Image<P>
+where
+    I: GenericImage<Pixel = P>,
+    P: Pixel,
+    C: ColorDistance<P>,
+    <P as image::Pixel>::Subpixel: 'static,
+    f32: From<P::Subpixel> + AsPrimitive<P::Subpixel>,
+{
     const MAX_CHANNELS: usize = 4;
     assert!(
         P::CHANNEL_COUNT as usize <= MAX_CHANNELS,
@@ -140,6 +181,7 @@ where
 
     let (width, height) = image.dimensions();
     let window_len = 2 * radius + 1;
+    let replicate = matches!(border, Border::Replicate);
 
     let bilateral_pixel_filter = |x, y| {
         debug_assert!(image.in_bounds(x, y));
@@ -151,18 +193,37 @@ where
 
         for w_y in -radius..=radius {
             for w_x in -radius..=radius {
-                // these casts will always be correct due to asserts made at the beginning of the
-                // function about the image width/height
-                //
-                // the subtraction will also never overflow due to the `is_empty()` assert
-                let window_y = (i32::from(w_y) + (y as i32)).clamp(0, (height as i32) - 1);
-                let window_x = (i32::from(w_x) + (x as i32)).clamp(0, (width as i32) - 1);
+                let window_pixel = if replicate {
+                    // these casts will always be correct due to asserts made at the beginning of the
+                    // function about the image width/height
+                    //
+                    // the subtraction will also never overflow due to the `is_empty()` assert
+                    let window_y = (i32::from(w_y) + (y as i32)).clamp(0, (height as i32) - 1);
+                    let window_x = (i32::from(w_x) + (x as i32)).clamp(0, (width as i32) - 1);
 
-                let (window_y, window_x) = (window_y as u32, window_x as u32);
+                    let (window_y, window_x) = (window_y as u32, window_x as u32);
 
-                debug_assert!(image.in_bounds(window_x, window_y));
-                // Safety: we clamped `window_x` and `window_y` to be in bounds.
-                let window_pixel = unsafe { image.unsafe_get_pixel(window_x, window_y) };
+                    debug_assert!(image.in_bounds(window_x, window_y));
+                    // Safety: we clamped `window_x` and `window_y` to be in bounds.
+                    unsafe { image.unsafe_get_pixel(window_x, window_y) }
+                } else {
+                    let coords = (
+                        border_coord(i64::from(w_y) + y as i64, height as i64, &border),
+                        border_coord(i64::from(w_x) + x as i64, width as i64, &border),
+                    );
+                    match coords {
+                        (Some(py), Some(px)) => {
+                            let (window_y, window_x) = (py as u32, px as u32);
+                            debug_assert!(image.in_bounds(window_x, window_y));
+                            unsafe { image.unsafe_get_pixel(window_x, window_y) }
+                        }
+                        (None, _) | (_, None) => match border {
+                            Border::Constant(p) => p,
+                            // `border_coord` only returns `None` for a constant border.
+                            _ => unreachable!(),
+                        },
+                    }
+                };
 
                 let spatial_weight = spatial_distance_lookup
                     [(window_len * (w_y + radius) + (w_x + radius)) as usize];
@@ -228,6 +289,7 @@ fn fast_exp_negative(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::Luma;
 
     #[cfg_attr(miri, ignore = "assert_pixels_eq fails")]
     #[test]
@@ -244,6 +306,58 @@ mod tests {
             6, 7, 7);
 
         assert_pixels_eq!(actual, expect);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "pre-existing Stacked Borrows UB in unsafe_get_pixel")]
+    fn test_default_bilateral_filter_matches_replicate_border_output() {
+        let image = gray_image!(
+            1, 2, 3;
+            4, 5, 6;
+            7, 8, 9);
+
+        assert_pixels_eq!(
+            bilateral_filter(&image, 1, 3.0, GaussianEuclideanColorDistance::new(10.0)),
+            bilateral_filter_with_border(
+                &image,
+                1,
+                3.0,
+                GaussianEuclideanColorDistance::new(10.0),
+                Border::Replicate
+            )
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "pre-existing Stacked Borrows UB in unsafe_get_pixel")]
+    fn test_bilateral_filter_border_modes_run_and_differ_at_edges() {
+        let image = gray_image!(
+            1, 2, 3;
+            4, 5, 6;
+            7, 8, 9);
+        let distance = || GaussianEuclideanColorDistance::new(10.0);
+
+        let replicate = bilateral_filter_with_border(&image, 1, 3.0, distance(), Border::Replicate);
+        let wrap = bilateral_filter_with_border(&image, 1, 3.0, distance(), Border::Wrap);
+        let reflect = bilateral_filter_with_border(&image, 1, 3.0, distance(), Border::Reflect);
+        let constant =
+            bilateral_filter_with_border(&image, 1, 3.0, distance(), Border::Constant(Luma([0u8])));
+
+        // Interior pixels are unaffected by border policy.
+        for y in 1..2 {
+            for x in 1..2 {
+                assert_eq!(replicate.get_pixel(x, y), wrap.get_pixel(x, y));
+                assert_eq!(replicate.get_pixel(x, y), reflect.get_pixel(x, y));
+                assert_eq!(replicate.get_pixel(x, y), constant.get_pixel(x, y));
+            }
+        }
+
+        // The wrap policy pulls distant values into corner windows, so at least
+        // one corner must differ from the replicate result.
+        assert_ne!(replicate.get_pixel(0, 0), wrap.get_pixel(0, 0));
+        // A zero constant border darkens the corner window relative to
+        // replicating the bright edge pixel.
+        assert!(constant.get_pixel(0, 0)[0] <= replicate.get_pixel(0, 0)[0]);
     }
 
     /// Exhaustively walks every representable f32 in [-87.0, 0.0] using

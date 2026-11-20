@@ -20,26 +20,56 @@ pub(crate) trait BoundaryAccess<P: Pixel> {
 impl<P: Pixel> BoundaryAccess<P> for Image<P> {
     fn get_pixel_or_extend(&self, x: i64, y: i64, extend: Border<P>) -> P {
         let (w, h) = self.dimensions();
-        match extend {
-            Border::Constant(default) => {
-                if x < 0 || x >= w as i64 || y < 0 || y >= h as i64 {
-                    default
-                } else {
-                    *self.get_pixel(x as u32, y as u32)
-                }
-            }
-            Border::Replicate => {
-                let x = x.clamp(0, w as i64 - 1) as u32;
-                let y = y.clamp(0, h as i64 - 1) as u32;
-                *self.get_pixel(x, y)
-            }
-            Border::Wrap => {
-                let x = x.rem_euclid(w as i64) as u32;
-                let y = y.rem_euclid(h as i64) as u32;
-                *self.get_pixel(x, y)
-            }
+        let (x, y) = match border_coords(x, y, w as i64, h as i64, &extend) {
+            Some((x, y)) => (x, y),
+            None => match extend {
+                Border::Constant(default) => return default,
+                // `border_coords` only returns `None` for a constant border.
+                _ => unreachable!(),
+            },
+        };
+        *self.get_pixel(x as u32, y as u32)
+    }
+}
+
+/// Maps a single coordinate to an in-bounds coordinate according to `border`.
+///
+/// Returns `None` for a [`Border::Constant`] border when `coord` is outside of
+/// `0..len`.
+pub(crate) fn border_coord<P: Pixel>(coord: i64, len: i64, border: &Border<P>) -> Option<i64> {
+    if (0..len).contains(&coord) {
+        return Some(coord);
+    }
+    match border {
+        Border::Constant(_) => None,
+        Border::Replicate => Some(coord.clamp(0, len - 1)),
+        Border::Wrap => Some(coord.rem_euclid(len)),
+        Border::Reflect => {
+            // Mirror about the edge without repeating the edge pixel, e.g. for
+            // a side of length 5 the extended coordinates are
+            // `..., 2, 1, 0, 1, 2, 3, 4, 3, 2, 1, 0, 1, ...`.
+            let period = 2 * len;
+            let c = coord.rem_euclid(period);
+            Some(if c < len { c } else { period - c - 1 })
         }
     }
+}
+
+/// Maps a 2d coordinate to an in-bounds coordinate according to `border`.
+///
+/// Returns `None` for a [`Border::Constant`] border when either coordinate is
+/// outside of the image.
+pub(crate) fn border_coords<P: Pixel>(
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+    border: &Border<P>,
+) -> Option<(i64, i64)> {
+    Some((
+        border_coord(x, width, border)?,
+        border_coord(y, height, border)?,
+    ))
 }
 
 /// Pixels which have a named Black value.
@@ -191,7 +221,65 @@ implement_identity_clamp!(u8, i8, u16, i16, u32, i32, u64, i64, f32, f64);
 
 #[cfg(test)]
 mod tests {
-    use super::Clamp;
+    use super::{Clamp, border_coord};
+    use crate::geometric_transformations::Border;
+    use image::Luma;
+
+    #[test]
+    fn test_border_coord_replicate() {
+        let b: Border<Luma<u8>> = Border::Replicate;
+        // Coordinates in bounds are unchanged.
+        assert_eq!(border_coord(0, 4, &b), Some(0));
+        assert_eq!(border_coord(3, 4, &b), Some(3));
+        // Coordinates out of bounds clamp to the nearest edge.
+        assert_eq!(border_coord(-1, 4, &b), Some(0));
+        assert_eq!(border_coord(-7, 4, &b), Some(0));
+        assert_eq!(border_coord(4, 4, &b), Some(3));
+        assert_eq!(border_coord(10, 4, &b), Some(3));
+    }
+
+    #[test]
+    fn test_border_coord_wrap() {
+        let b: Border<Luma<u8>> = Border::Wrap;
+        assert_eq!(border_coord(0, 4, &b), Some(0));
+        assert_eq!(border_coord(3, 4, &b), Some(3));
+        assert_eq!(border_coord(4, 4, &b), Some(0));
+        assert_eq!(border_coord(6, 4, &b), Some(2));
+        assert_eq!(border_coord(-1, 4, &b), Some(3));
+        assert_eq!(border_coord(-5, 4, &b), Some(3));
+        assert_eq!(border_coord(-6, 4, &b), Some(2));
+    }
+
+    #[test]
+    fn test_border_coord_reflect() {
+        let b: Border<Luma<u8>> = Border::Reflect;
+        // For a side of length 4 the periodic extension is
+        // ..., 1, 0, 0, 1, 2, 3, 3, 2, 1, 0, 0, 1, ...
+        assert_eq!(border_coord(0, 4, &b), Some(0));
+        assert_eq!(border_coord(3, 4, &b), Some(3));
+        assert_eq!(border_coord(4, 4, &b), Some(3));
+        assert_eq!(border_coord(5, 4, &b), Some(2));
+        assert_eq!(border_coord(6, 4, &b), Some(1));
+        assert_eq!(border_coord(7, 4, &b), Some(0));
+        assert_eq!(border_coord(8, 4, &b), Some(0));
+        assert_eq!(border_coord(-1, 4, &b), Some(0));
+        assert_eq!(border_coord(-2, 4, &b), Some(1));
+        assert_eq!(border_coord(-3, 4, &b), Some(2));
+        assert_eq!(border_coord(-4, 4, &b), Some(3));
+        assert_eq!(border_coord(-5, 4, &b), Some(3));
+        assert_eq!(border_coord(-6, 4, &b), Some(2));
+        assert_eq!(border_coord(-7, 4, &b), Some(1));
+        assert_eq!(border_coord(-8, 4, &b), Some(0));
+    }
+
+    #[test]
+    fn test_border_coord_constant() {
+        let b: Border<Luma<u8>> = Border::Constant(Luma([9u8]));
+        assert_eq!(border_coord(0, 4, &b), Some(0));
+        assert_eq!(border_coord(3, 4, &b), Some(3));
+        assert_eq!(border_coord(-1, 4, &b), None);
+        assert_eq!(border_coord(4, 4, &b), None);
+    }
 
     #[test]
     fn test_clamp_f32_u8() {

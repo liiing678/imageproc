@@ -13,7 +13,8 @@ pub use self::box_filter::box_filter;
 
 use image::{GenericImageView, GrayImage, Luma, Pixel, Primitive};
 
-use crate::definitions::{Clamp, Image};
+use crate::definitions::{Clamp, Image, border_coord};
+use crate::geometric_transformations::Border;
 use crate::kernel::{self, Kernel};
 use crate::map::{ChannelMap, WithChannel};
 use num::Num;
@@ -22,11 +23,39 @@ use std::cmp::{max, min};
 use std::f32;
 
 /// Returns 2d correlation of an image. Intermediate calculations are performed
-/// at type K, and the results converted to pixel Q via f. Pads by continuity.
+/// at type K, and the results converted to pixel Q via f. Pads by continuity,
+/// i.e. as if with [`Border::Replicate`].
 ///
 /// # Panics
 /// If `P::CHANNEL_COUNT != Q::CHANNEL_COUNT`
-pub fn filter<P, K, F, Q>(image: &Image<P>, kernel: Kernel<K>, mut f: F) -> Image<Q>
+pub fn filter<P, K, F, Q>(image: &Image<P>, kernel: Kernel<K>, f: F) -> Image<Q>
+where
+    P: Pixel,
+    <P as Pixel>::Subpixel: Into<K>,
+    Q: Pixel,
+    F: FnMut(K) -> Q::Subpixel,
+    K: Copy + Num,
+{
+    filter_with_border(image, kernel, Border::Replicate, f)
+}
+
+/// Returns 2d correlation of an image, with boundary handling controlled by
+/// `border`. Intermediate calculations are performed at type K, and the results
+/// converted to pixel Q via f.
+///
+/// Out-of-bounds samples use the pixel selected by `border` (see [`Border`]).
+/// For [`Border::Constant`], out-of-bounds samples contribute zero to the
+/// accumulation, which is equivalent to extending the image with any constant
+/// pixel when the kernel values are the same for every channel.
+///
+/// # Panics
+/// If `P::CHANNEL_COUNT != Q::CHANNEL_COUNT`
+pub fn filter_with_border<P, K, F, Q>(
+    image: &Image<P>,
+    kernel: Kernel<K>,
+    border: Border<P>,
+    mut f: F,
+) -> Image<Q>
 where
     P: Pixel,
     <P as Pixel>::Subpixel: Into<K>,
@@ -44,15 +73,47 @@ where
     let (k_width, k_height) = (kernel.width as i64, kernel.height as i64);
     let (width, height) = (width as i64, height as i64);
 
+    // The specialised path below avoids boundary coordinate resolution for the
+    // historical default behaviour of padding by continuity.
+    if matches!(border, Border::Replicate) {
+        for y in 0..height {
+            for x in 0..width {
+                for k_y in 0..k_height {
+                    let y_p = min(height - 1, max(0, y + k_y - k_height / 2)) as u32;
+                    for k_x in 0..k_width {
+                        let x_p = min(width - 1, max(0, x + k_x - k_width / 2)) as u32;
+
+                        debug_assert!(image.in_bounds(x_p, y_p));
+                        let pixel = unsafe { image.unsafe_get_pixel(x_p, y_p) };
+                        accumulate(&mut acc, &pixel, unsafe {
+                            kernel.get_unchecked(k_x as u32, k_y as u32)
+                        });
+                    }
+                }
+                let out_channels = out.get_pixel_mut(x as u32, y as u32).channels_mut();
+                for (a, c) in acc.iter_mut().zip(out_channels) {
+                    *c = f(*a);
+                    *a = zero;
+                }
+            }
+        }
+        return out;
+    }
+
     for y in 0..height {
         for x in 0..width {
             for k_y in 0..k_height {
-                let y_p = min(height - 1, max(0, y + k_y - k_height / 2)) as u32;
+                let y_p = border_coord(y + k_y - k_height / 2, height, &border);
                 for k_x in 0..k_width {
-                    let x_p = min(width - 1, max(0, x + k_x - k_width / 2)) as u32;
+                    let x_p = border_coord(x + k_x - k_width / 2, width, &border);
+                    // For a constant border an out-of-bounds sample contributes
+                    // zero, so skip the accumulation entirely.
+                    let (Some(x_p), Some(y_p)) = (x_p, y_p) else {
+                        continue;
+                    };
 
-                    debug_assert!(image.in_bounds(x_p, y_p));
-                    let pixel = unsafe { image.unsafe_get_pixel(x_p, y_p) };
+                    debug_assert!(image.in_bounds(x_p as u32, y_p as u32));
+                    let pixel = unsafe { image.unsafe_get_pixel(x_p as u32, y_p as u32) };
                     accumulate(&mut acc, &pixel, unsafe {
                         kernel.get_unchecked(k_x as u32, k_y as u32)
                     });
@@ -78,6 +139,24 @@ where
     F: Sync + Fn(K) -> Q::Subpixel,
     K: Copy + Num + Sync,
 {
+    filter_with_border_parallel(image, kernel, Border::Replicate, f)
+}
+
+#[cfg(feature = "rayon")]
+#[doc = generate_parallel_doc_comment!("filter_with_border")]
+pub fn filter_with_border_parallel<P, K, F, Q>(
+    image: &Image<P>,
+    kernel: Kernel<K>,
+    border: Border<P>,
+    f: F,
+) -> Image<Q>
+where
+    P: Pixel + Sync,
+    P::Subpixel: Into<K> + Sync,
+    Q: Pixel + Send,
+    F: Sync + Fn(K) -> Q::Subpixel,
+    K: Copy + Num + Sync,
+{
     use num::Zero;
     use rayon::prelude::*;
 
@@ -86,6 +165,7 @@ where
 
     let (k_width, k_height) = (kernel.width as i64, kernel.height as i64);
     let (width, height) = (image.width() as i64, image.height() as i64);
+    let replicate = matches!(border, Border::Replicate);
 
     let out_rows: Vec<Vec<_>> = (0..height)
         .into_par_iter()
@@ -96,12 +176,23 @@ where
 
             for x in 0..width {
                 for k_y in 0..k_height {
-                    let y_p = min(height - 1, max(0, y + k_y - k_height / 2)) as u32;
+                    let y_p = if replicate {
+                        Some(min(height - 1, max(0, y + k_y - k_height / 2)))
+                    } else {
+                        border_coord(y + k_y - k_height / 2, height, &border)
+                    };
                     for k_x in 0..k_width {
-                        let x_p = min(width - 1, max(0, x + k_x - k_width / 2)) as u32;
+                        let x_p = if replicate {
+                            Some(min(width - 1, max(0, x + k_x - k_width / 2)))
+                        } else {
+                            border_coord(x + k_x - k_width / 2, width, &border)
+                        };
+                        let (Some(x_p), Some(y_p)) = (x_p, y_p) else {
+                            continue;
+                        };
 
-                        debug_assert!(image.in_bounds(x_p, y_p));
-                        let pixel = unsafe { image.unsafe_get_pixel(x_p, y_p) };
+                        debug_assert!(image.in_bounds(x_p as u32, y_p as u32));
+                        let pixel = unsafe { image.unsafe_get_pixel(x_p as u32, y_p as u32) };
                         accumulate(&mut acc, &pixel, unsafe {
                             kernel.get_unchecked(k_x as u32, k_y as u32)
                         });
@@ -165,8 +256,31 @@ where
 
 /// Returns 2d correlation of view with the outer product of the 1d
 /// kernels `h_kernel` and `v_kernel`.
+///
+/// Pads by continuity, i.e. as if with [`Border::Replicate`].
 #[must_use = "the function does not modify the original image"]
 pub fn separable_filter<P, K>(image: &Image<P>, h_kernel: &[K], v_kernel: &[K]) -> Image<P>
+where
+    P: Pixel,
+    <P as Pixel>::Subpixel: Into<K> + Clamp<K>,
+    K: Num + Copy,
+{
+    separable_filter_with_border(image, h_kernel, v_kernel, Border::Replicate)
+}
+
+/// Returns 2d correlation of view with the outer product of the 1d
+/// kernels `h_kernel` and `v_kernel`, with boundary handling controlled by
+/// `border`.
+///
+/// For [`Border::Constant`], out-of-bounds samples contribute zero to the
+/// accumulation.
+#[must_use = "the function does not modify the original image"]
+pub fn separable_filter_with_border<P, K>(
+    image: &Image<P>,
+    h_kernel: &[K],
+    v_kernel: &[K],
+    border: Border<P>,
+) -> Image<P>
 where
     P: Pixel,
     <P as Pixel>::Subpixel: Into<K> + Clamp<K>,
@@ -178,12 +292,14 @@ where
         "the two 1D kernels must be the same length"
     );
 
-    let h = horizontal_filter(image, h_kernel);
-    vertical_filter(&h, v_kernel)
+    let h = horizontal_filter_with_border(image, h_kernel, border);
+    vertical_filter_with_border(&h, v_kernel, border)
 }
 
 /// Returns 2d correlation of an image with the outer product of the 1d
 /// kernel filter with itself.
+///
+/// Pads by continuity, i.e. as if with [`Border::Replicate`].
 #[must_use = "the function does not modify the original image"]
 pub fn separable_filter_equal<P, K>(image: &Image<P>, kernel: &[K]) -> Image<P>
 where
@@ -194,8 +310,25 @@ where
     separable_filter(image, kernel, kernel)
 }
 
+/// Returns 2d correlation of an image with the outer product of the 1d
+/// kernel filter with itself, with boundary handling controlled by `border`.
+#[must_use = "the function does not modify the original image"]
+pub fn separable_filter_equal_with_border<P, K>(
+    image: &Image<P>,
+    kernel: &[K],
+    border: Border<P>,
+) -> Image<P>
+where
+    P: Pixel,
+    <P as Pixel>::Subpixel: Into<K> + Clamp<K>,
+    K: Num + Copy,
+{
+    separable_filter_with_border(image, kernel, kernel, border)
+}
+
 /// Returns 2d correlation of an image with a row-major kernel. Intermediate calculations are
-/// performed at type K, and the results clamped to subpixel type S. Pads by continuity.
+/// performed at type K, and the results clamped to subpixel type S. Pads by continuity,
+/// i.e. as if with [`Border::Replicate`].
 ///
 /// A parallelized version of this function exists with [`filter_clamped_parallel`] when
 /// the crate `rayon` feature is enabled.
@@ -207,6 +340,27 @@ where
     S: Clamp<K> + Primitive,
 {
     filter(image, kernel, S::clamp)
+}
+
+/// Returns 2d correlation of an image with a row-major kernel, with boundary
+/// handling controlled by `border`. Intermediate calculations are performed at
+/// type K, and the results clamped to subpixel type S.
+///
+/// A parallelized version of this function exists with
+/// [`filter_clamped_with_border_parallel`] when the crate `rayon` feature is
+/// enabled.
+pub fn filter_clamped_with_border<P, K, S>(
+    image: &Image<P>,
+    kernel: Kernel<K>,
+    border: Border<P>,
+) -> Image<ChannelMap<P, S>>
+where
+    P: WithChannel<S>,
+    P::Subpixel: Into<K>,
+    K: Num + Copy + From<<P as image::Pixel>::Subpixel>,
+    S: Clamp<K> + Primitive,
+{
+    filter_with_border(image, kernel, border, S::clamp)
 }
 
 #[cfg(feature = "rayon")]
@@ -225,11 +379,48 @@ where
     filter_parallel(image, kernel, S::clamp)
 }
 
+#[cfg(feature = "rayon")]
+#[doc = generate_parallel_doc_comment!("filter_clamped_with_border")]
+pub fn filter_clamped_with_border_parallel<P, K, S>(
+    image: &Image<P>,
+    kernel: Kernel<K>,
+    border: Border<P>,
+) -> Image<ChannelMap<P, S>>
+where
+    P: Sync + WithChannel<S>,
+    P::Subpixel: Into<K> + Sync,
+    <P as WithChannel<S>>::Pixel: Send,
+    K: Num + Copy + From<<P as image::Pixel>::Subpixel> + Sync,
+    S: Clamp<K> + Primitive + Send,
+{
+    filter_with_border_parallel(image, kernel, border, S::clamp)
+}
+
 /// Returns horizontal correlations between an image and a 1d kernel.
-/// Pads by continuity. Intermediate calculations are performed at
-/// type K.
+/// Pads by continuity, i.e. as if with [`Border::Replicate`]. Intermediate
+/// calculations are performed at type K.
 #[must_use = "the function does not modify the original image"]
 pub fn horizontal_filter<P, K>(image: &Image<P>, kernel: &[K]) -> Image<P>
+where
+    P: Pixel,
+    <P as Pixel>::Subpixel: Into<K> + Clamp<K>,
+    K: Num + Copy,
+{
+    horizontal_filter_with_border(image, kernel, Border::Replicate)
+}
+
+/// Returns horizontal correlations between an image and a 1d kernel, with
+/// boundary handling controlled by `border`. Intermediate calculations are
+/// performed at type K.
+///
+/// For [`Border::Constant`], out-of-bounds samples contribute zero to the
+/// accumulation.
+#[must_use = "the function does not modify the original image"]
+pub fn horizontal_filter_with_border<P, K>(
+    image: &Image<P>,
+    kernel: &[K],
+    border: Border<P>,
+) -> Image<P>
 where
     P: Pixel,
     <P as Pixel>::Subpixel: Into<K> + Clamp<K>,
@@ -245,20 +436,70 @@ where
     let k_width = kernel.len() as i32;
     let half_k = k_width / 2;
 
-    // Typically the image side will be much larger than the kernel length.
-    // In that case we can remove a lot of bounds checks for most pixels.
-    if k_width >= width as i32 {
+    // The specialised paths below avoid boundary coordinate resolution for the
+    // historical default behaviour of padding by continuity.
+    if matches!(border, Border::Replicate) {
+        // Typically the image side will be much larger than the kernel length.
+        // In that case we can remove a lot of bounds checks for most pixels.
+        if k_width >= width as i32 {
+            for y in 0..height {
+                for x in 0..width {
+                    for (i, k) in kernel.iter().enumerate() {
+                        let x_unchecked = (x as i32) + i as i32 - half_k;
+                        let x_p = max(0, min(x_unchecked, width as i32 - 1)) as u32;
+                        debug_assert!(image.in_bounds(x_p, y));
+                        let p = unsafe { image.unsafe_get_pixel(x_p, y) };
+                        accumulate(&mut acc, &p, *k);
+                    }
+
+                    let out_channels = out.get_pixel_mut(x, y).channels_mut();
+                    clamp_and_reset::<P, K>(&mut acc, out_channels, zero);
+                }
+            }
+
+            return out;
+        }
+
         for y in 0..height {
-            for x in 0..width {
+            // Left margin - need to check lower bound only
+            for x in 0..half_k {
                 for (i, k) in kernel.iter().enumerate() {
-                    let x_unchecked = (x as i32) + i as i32 - half_k;
-                    let x_p = max(0, min(x_unchecked, width as i32 - 1)) as u32;
+                    let x_unchecked = x + i as i32 - half_k;
+                    let x_p = max(0, x_unchecked) as u32;
                     debug_assert!(image.in_bounds(x_p, y));
                     let p = unsafe { image.unsafe_get_pixel(x_p, y) };
                     accumulate(&mut acc, &p, *k);
                 }
 
-                let out_channels = out.get_pixel_mut(x, y).channels_mut();
+                let out_channels = out.get_pixel_mut(x as u32, y).channels_mut();
+                clamp_and_reset::<P, K>(&mut acc, out_channels, zero);
+            }
+
+            // Neither margin - don't need bounds check on either side
+            for x in half_k..(width as i32 - half_k) {
+                for (i, k) in kernel.iter().enumerate() {
+                    let x_unchecked = x + i as i32 - half_k;
+                    let x_p = x_unchecked as u32;
+                    debug_assert!(image.in_bounds(x_p, y));
+                    let p = unsafe { image.unsafe_get_pixel(x_p, y) };
+                    accumulate(&mut acc, &p, *k);
+                }
+
+                let out_channels = out.get_pixel_mut(x as u32, y).channels_mut();
+                clamp_and_reset::<P, K>(&mut acc, out_channels, zero);
+            }
+
+            // Right margin - need to check upper bound only
+            for x in (width as i32 - half_k)..(width as i32) {
+                for (i, k) in kernel.iter().enumerate() {
+                    let x_unchecked = x + i as i32 - half_k;
+                    let x_p = min(x_unchecked, width as i32 - 1) as u32;
+                    debug_assert!(image.in_bounds(x_p, y));
+                    let p = unsafe { image.unsafe_get_pixel(x_p, y) };
+                    accumulate(&mut acc, &p, *k);
+                }
+
+                let out_channels = out.get_pixel_mut(x as u32, y).channels_mut();
                 clamp_and_reset::<P, K>(&mut acc, out_channels, zero);
             }
         }
@@ -266,46 +507,21 @@ where
         return out;
     }
 
+    // Generic path: resolve every sample coordinate through the border policy.
     for y in 0..height {
-        // Left margin - need to check lower bound only
-        for x in 0..half_k {
+        for x in 0..width {
             for (i, k) in kernel.iter().enumerate() {
-                let x_unchecked = x + i as i32 - half_k;
-                let x_p = max(0, x_unchecked) as u32;
-                debug_assert!(image.in_bounds(x_p, y));
-                let p = unsafe { image.unsafe_get_pixel(x_p, y) };
+                let x_unchecked = x as i64 + i as i64 - half_k as i64;
+                let Some(x_p) = border_coord(x_unchecked, width as i64, &border) else {
+                    // Constant border: an out-of-bounds sample contributes zero.
+                    continue;
+                };
+                debug_assert!(image.in_bounds(x_p as u32, y));
+                let p = unsafe { image.unsafe_get_pixel(x_p as u32, y) };
                 accumulate(&mut acc, &p, *k);
             }
 
-            let out_channels = out.get_pixel_mut(x as u32, y).channels_mut();
-            clamp_and_reset::<P, K>(&mut acc, out_channels, zero);
-        }
-
-        // Neither margin - don't need bounds check on either side
-        for x in half_k..(width as i32 - half_k) {
-            for (i, k) in kernel.iter().enumerate() {
-                let x_unchecked = x + i as i32 - half_k;
-                let x_p = x_unchecked as u32;
-                debug_assert!(image.in_bounds(x_p, y));
-                let p = unsafe { image.unsafe_get_pixel(x_p, y) };
-                accumulate(&mut acc, &p, *k);
-            }
-
-            let out_channels = out.get_pixel_mut(x as u32, y).channels_mut();
-            clamp_and_reset::<P, K>(&mut acc, out_channels, zero);
-        }
-
-        // Right margin - need to check upper bound only
-        for x in (width as i32 - half_k)..(width as i32) {
-            for (i, k) in kernel.iter().enumerate() {
-                let x_unchecked = x + i as i32 - half_k;
-                let x_p = min(x_unchecked, width as i32 - 1) as u32;
-                debug_assert!(image.in_bounds(x_p, y));
-                let p = unsafe { image.unsafe_get_pixel(x_p, y) };
-                accumulate(&mut acc, &p, *k);
-            }
-
-            let out_channels = out.get_pixel_mut(x as u32, y).channels_mut();
+            let out_channels = out.get_pixel_mut(x, y).channels_mut();
             clamp_and_reset::<P, K>(&mut acc, out_channels, zero);
         }
     }
@@ -314,9 +530,28 @@ where
 }
 
 /// Returns horizontal correlations between an image and a 1d kernel.
-/// Pads by continuity.
+/// Pads by continuity, i.e. as if with [`Border::Replicate`].
 #[must_use = "the function does not modify the original image"]
 pub fn vertical_filter<P, K>(image: &Image<P>, kernel: &[K]) -> Image<P>
+where
+    P: Pixel,
+    <P as Pixel>::Subpixel: Into<K> + Clamp<K>,
+    K: Num + Copy,
+{
+    vertical_filter_with_border(image, kernel, Border::Replicate)
+}
+
+/// Returns vertical correlations between an image and a 1d kernel, with
+/// boundary handling controlled by `border`.
+///
+/// For [`Border::Constant`], out-of-bounds samples contribute zero to the
+/// accumulation.
+#[must_use = "the function does not modify the original image"]
+pub fn vertical_filter_with_border<P, K>(
+    image: &Image<P>,
+    kernel: &[K],
+    border: Border<P>,
+) -> Image<P>
 where
     P: Pixel,
     <P as Pixel>::Subpixel: Into<K> + Clamp<K>,
@@ -332,20 +567,74 @@ where
     let k_height = kernel.len() as i32;
     let half_k = k_height / 2;
 
-    // Typically the image side will be much larger than the kernel length.
-    // In that case we can remove a lot of bounds checks for most pixels.
-    if k_height >= height as i32 {
-        for y in 0..height {
+    // The specialised paths below avoid boundary coordinate resolution for the
+    // historical default behaviour of padding by continuity.
+    if matches!(border, Border::Replicate) {
+        // Typically the image side will be much larger than the kernel length.
+        // In that case we can remove a lot of bounds checks for most pixels.
+        if k_height >= height as i32 {
+            for y in 0..height {
+                for x in 0..width {
+                    for (i, k) in kernel.iter().enumerate() {
+                        let y_unchecked = (y as i32) + i as i32 - half_k;
+                        let y_p = max(0, min(y_unchecked, height as i32 - 1)) as u32;
+                        debug_assert!(image.in_bounds(x, y_p));
+                        let p = unsafe { image.unsafe_get_pixel(x, y_p) };
+                        accumulate(&mut acc, &p, *k);
+                    }
+
+                    let out_channels = out.get_pixel_mut(x, y).channels_mut();
+                    clamp_and_reset::<P, K>(&mut acc, out_channels, zero);
+                }
+            }
+
+            return out;
+        }
+
+        // Top margin - need to check lower bound only
+        for y in 0..half_k {
             for x in 0..width {
                 for (i, k) in kernel.iter().enumerate() {
-                    let y_unchecked = (y as i32) + i as i32 - half_k;
-                    let y_p = max(0, min(y_unchecked, height as i32 - 1)) as u32;
+                    let y_unchecked = y + i as i32 - half_k;
+                    let y_p = max(0, y_unchecked) as u32;
                     debug_assert!(image.in_bounds(x, y_p));
                     let p = unsafe { image.unsafe_get_pixel(x, y_p) };
                     accumulate(&mut acc, &p, *k);
                 }
 
-                let out_channels = out.get_pixel_mut(x, y).channels_mut();
+                let out_channels = out.get_pixel_mut(x, y as u32).channels_mut();
+                clamp_and_reset::<P, K>(&mut acc, out_channels, zero);
+            }
+        }
+
+        // Neither margin - don't need bounds check on either side
+        for y in half_k..(height as i32 - half_k) {
+            for x in 0..width {
+                for (i, k) in kernel.iter().enumerate() {
+                    let y_unchecked = y + i as i32 - half_k;
+                    let y_p = y_unchecked as u32;
+                    debug_assert!(image.in_bounds(x, y_p));
+                    let p = unsafe { image.unsafe_get_pixel(x, y_p) };
+                    accumulate(&mut acc, &p, *k);
+                }
+
+                let out_channels = out.get_pixel_mut(x, y as u32).channels_mut();
+                clamp_and_reset::<P, K>(&mut acc, out_channels, zero);
+            }
+        }
+
+        // Bottom margin - need to check upper bound only
+        for y in (height as i32 - half_k)..(height as i32) {
+            for x in 0..width {
+                for (i, k) in kernel.iter().enumerate() {
+                    let y_unchecked = y + i as i32 - half_k;
+                    let y_p = min(y_unchecked, height as i32 - 1) as u32;
+                    debug_assert!(image.in_bounds(x, y_p));
+                    let p = unsafe { image.unsafe_get_pixel(x, y_p) };
+                    accumulate(&mut acc, &p, *k);
+                }
+
+                let out_channels = out.get_pixel_mut(x, y as u32).channels_mut();
                 clamp_and_reset::<P, K>(&mut acc, out_channels, zero);
             }
         }
@@ -353,50 +642,21 @@ where
         return out;
     }
 
-    // Top margin - need to check lower bound only
-    for y in 0..half_k {
+    // Generic path: resolve every sample coordinate through the border policy.
+    for y in 0..height {
         for x in 0..width {
             for (i, k) in kernel.iter().enumerate() {
-                let y_unchecked = y + i as i32 - half_k;
-                let y_p = max(0, y_unchecked) as u32;
-                debug_assert!(image.in_bounds(x, y_p));
-                let p = unsafe { image.unsafe_get_pixel(x, y_p) };
+                let y_unchecked = y as i64 + i as i64 - half_k as i64;
+                let Some(y_p) = border_coord(y_unchecked, height as i64, &border) else {
+                    // Constant border: an out-of-bounds sample contributes zero.
+                    continue;
+                };
+                debug_assert!(image.in_bounds(x, y_p as u32));
+                let p = unsafe { image.unsafe_get_pixel(x, y_p as u32) };
                 accumulate(&mut acc, &p, *k);
             }
 
-            let out_channels = out.get_pixel_mut(x, y as u32).channels_mut();
-            clamp_and_reset::<P, K>(&mut acc, out_channels, zero);
-        }
-    }
-
-    // Neither margin - don't need bounds check on either side
-    for y in half_k..(height as i32 - half_k) {
-        for x in 0..width {
-            for (i, k) in kernel.iter().enumerate() {
-                let y_unchecked = y + i as i32 - half_k;
-                let y_p = y_unchecked as u32;
-                debug_assert!(image.in_bounds(x, y_p));
-                let p = unsafe { image.unsafe_get_pixel(x, y_p) };
-                accumulate(&mut acc, &p, *k);
-            }
-
-            let out_channels = out.get_pixel_mut(x, y as u32).channels_mut();
-            clamp_and_reset::<P, K>(&mut acc, out_channels, zero);
-        }
-    }
-
-    // Right margin - need to check upper bound only
-    for y in (height as i32 - half_k)..(height as i32) {
-        for x in 0..width {
-            for (i, k) in kernel.iter().enumerate() {
-                let y_unchecked = y + i as i32 - half_k;
-                let y_p = min(y_unchecked, height as i32 - 1) as u32;
-                debug_assert!(image.in_bounds(x, y_p));
-                let p = unsafe { image.unsafe_get_pixel(x, y_p) };
-                accumulate(&mut acc, &p, *k);
-            }
-
-            let out_channels = out.get_pixel_mut(x, y as u32).channels_mut();
+            let out_channels = out.get_pixel_mut(x, y).channels_mut();
             clamp_and_reset::<P, K>(&mut acc, out_channels, zero);
         }
     }
@@ -845,13 +1105,280 @@ mod tests {
         let image2 = gaussian_blur_f32(&image, 6f32);
         assert_pixels_eq_within!(image2, image, 1e-6);
     }
+
+    /// Fixed 3x3 image and [1, 2, 1] / 4 kernel used by the hand-computed
+    /// border tests. Every expected value below is derived by explicitly
+    /// extending the image according to the border policy and correlating the
+    /// extended image with the kernel.
+    fn border_test_image() -> Image<Luma<f32>> {
+        gray_image!(type: f32,
+            1.0, 2.0, 3.0;
+            4.0, 5.0, 6.0;
+            7.0, 8.0, 9.0)
+    }
+    fn border_test_kernel() -> [f32; 3] {
+        [0.25, 0.5, 0.25]
+    }
+
+    #[test]
+    fn test_horizontal_filter_border_modes_match_hand_computed_reference() {
+        let image = border_test_image();
+        let kernel = border_test_kernel();
+
+        // With radius 1 and a side length of 3 the reflected extension happens
+        // to equal the replicated one, so both produce the same output here:
+        // extended first row 1, 1, 1, 2, 3, 3, 3.
+        let expected_replicate = gray_image!(type: f32,
+            1.25, 2.00, 2.75;
+            4.25, 5.00, 5.75;
+            7.25, 8.00, 8.75);
+        assert_pixels_eq_within!(
+            horizontal_filter_with_border(&image, &kernel, Border::Replicate),
+            expected_replicate,
+            1e-6
+        );
+        assert_pixels_eq_within!(
+            horizontal_filter_with_border(&image, &kernel, Border::Reflect),
+            expected_replicate,
+            1e-6
+        );
+
+        // Wrap: extended first row 3, 1, 1, 2, 3, 3, 1.
+        let expected_wrap = gray_image!(type: f32,
+            1.75, 2.00, 2.25;
+            4.75, 5.00, 5.25;
+            7.75, 8.00, 8.25);
+        assert_pixels_eq_within!(
+            horizontal_filter_with_border(&image, &kernel, Border::Wrap),
+            expected_wrap,
+            1e-6
+        );
+
+        // Constant(0): extended first row 0, 1, 1, 2, 3, 3, 0.
+        let expected_constant = gray_image!(type: f32,
+            1.00, 2.00, 2.00;
+            3.25, 5.00, 4.25;
+            5.50, 8.00, 6.50);
+        assert_pixels_eq_within!(
+            horizontal_filter_with_border(&image, &kernel, Border::Constant(Luma([0f32]))),
+            expected_constant,
+            1e-6
+        );
+    }
+
+    #[test]
+    fn test_horizontal_filter_reflect_distinguished_from_replicate() {
+        // A kernel wider than the image (radius 2) reaches coordinates where
+        // reflection and replication differ.
+        let image = gray_image!(type: f32, 1.0, 2.0, 3.0, 4.0, 5.0);
+        let kernel = [0.2f32; 5];
+
+        // Replicate at x = 0: samples 1, 1, 1, 2, 3 -> mean 1.6.
+        // Reflect at x = 0: samples 3, 2, 1, 2, 3 -> mean 1.8.
+        // Wrap at x = 0: samples 4, 5, 1, 2, 3 -> mean 3.0.
+        // Constant at x = 0: samples 0, 0, 1, 2, 3 -> mean 1.2.
+        let expected_replicate = gray_image!(type: f32, 1.6, 2.2, 3.0, 3.8, 4.4);
+        let expected_reflect = gray_image!(type: f32, 1.8, 2.2, 3.0, 3.8, 4.2);
+        let expected_wrap = gray_image!(type: f32, 3.0, 3.0, 3.0, 3.0, 3.0);
+        let expected_constant = gray_image!(type: f32, 1.2, 2.0, 3.0, 2.8, 2.4);
+
+        assert_pixels_eq_within!(
+            horizontal_filter_with_border(&image, &kernel, Border::Replicate),
+            expected_replicate,
+            1e-6
+        );
+        assert_pixels_eq_within!(
+            horizontal_filter_with_border(&image, &kernel, Border::Reflect),
+            expected_reflect,
+            1e-6
+        );
+        assert_pixels_eq_within!(
+            horizontal_filter_with_border(&image, &kernel, Border::Wrap),
+            expected_wrap,
+            1e-6
+        );
+        assert_pixels_eq_within!(
+            horizontal_filter_with_border(&image, &kernel, Border::Constant(Luma([0f32]))),
+            expected_constant,
+            1e-6
+        );
+    }
+
+    #[test]
+    fn test_vertical_filter_border_modes_match_hand_computed_reference() {
+        let image = border_test_image();
+        let kernel = border_test_kernel();
+
+        // For the first column the extended columns are, in order:
+        // replicate/reflect: 1, 1, 1, 4, 7, 7, 7
+        // wrap:              7, 1, 1, 4, 7, 7, 1
+        // constant:          0, 1, 1, 4, 7, 7, 0
+        let expected_replicate = gray_image!(type: f32,
+            1.75, 2.75, 3.75;
+            4.00, 5.00, 6.00;
+            6.25, 7.25, 8.25);
+        let expected_wrap = gray_image!(type: f32,
+            3.25, 4.25, 5.25;
+            4.00, 5.00, 6.00;
+            4.75, 5.75, 6.75);
+        let expected_constant = gray_image!(type: f32,
+            1.50, 2.25, 3.00;
+            4.00, 5.00, 6.00;
+            4.50, 5.25, 6.00);
+
+        assert_pixels_eq_within!(
+            vertical_filter_with_border(&image, &kernel, Border::Replicate),
+            expected_replicate,
+            1e-6
+        );
+        assert_pixels_eq_within!(
+            vertical_filter_with_border(&image, &kernel, Border::Reflect),
+            expected_replicate,
+            1e-6
+        );
+        assert_pixels_eq_within!(
+            vertical_filter_with_border(&image, &kernel, Border::Wrap),
+            expected_wrap,
+            1e-6
+        );
+        assert_pixels_eq_within!(
+            vertical_filter_with_border(&image, &kernel, Border::Constant(Luma([0f32]))),
+            expected_constant,
+            1e-6
+        );
+    }
+
+    #[test]
+    fn test_separable_filter_border_modes_match_hand_computed_reference() {
+        let image = border_test_image();
+        let kernel = border_test_kernel();
+
+        // Two passes of the [1, 2, 1] / 4 kernel. With radius 1 reflect and
+        // replicate coincide, so only wrap and constant produce different
+        // values; the radius-2 horizontal test distinguishes reflect directly.
+        let expected_replicate = gray_image!(type: f32,
+            2.0000, 2.7500, 3.5000;
+            4.2500, 5.0000, 5.7500;
+            6.5000, 7.2500, 8.0000);
+        let expected_wrap = gray_image!(type: f32,
+            4.0000, 4.2500, 4.5000;
+            4.7500, 5.0000, 5.2500;
+            5.5000, 5.7500, 6.0000);
+        let expected_constant = gray_image!(type: f32,
+            1.3125, 2.2500, 2.0625;
+            3.2500, 5.0000, 4.2500;
+            3.5625, 5.2500, 4.3125);
+
+        assert_pixels_eq_within!(
+            separable_filter_equal_with_border(&image, &kernel, Border::Replicate),
+            expected_replicate,
+            1e-6
+        );
+        assert_pixels_eq_within!(
+            separable_filter_equal_with_border(&image, &kernel, Border::Reflect),
+            expected_replicate,
+            1e-6
+        );
+        assert_pixels_eq_within!(
+            separable_filter_equal_with_border(&image, &kernel, Border::Wrap),
+            expected_wrap,
+            1e-6
+        );
+        assert_pixels_eq_within!(
+            separable_filter_equal_with_border(&image, &kernel, Border::Constant(Luma([0f32]))),
+            expected_constant,
+            1e-6
+        );
+    }
+
+    #[test]
+    fn test_filter_2d_border_modes_match_hand_computed_reference() {
+        // Asymmetric 2x2 kernel [1, 2; 3, 4]. As with all even-sized kernels,
+        // its centre is offset: kernel index (kx, ky) samples image coordinate
+        // (x + kx - 1, y + ky - 1), see `test_kernel_filter_with_even_kernel_side`.
+        let image = gray_image!(type: f32,
+            1.0, 2.0;
+            3.0, 4.0);
+        let kernel = Kernel::new(&[1.0f32, 2.0, 3.0, 4.0], 2, 2);
+
+        // Replicate and reflect coincide on a 2x2 image whose kernel only
+        // reaches one pixel past the edge. At (0, 0) all samples resolve to
+        // (0, 0), giving (1 + 2 + 3 + 4) * 1 = 10.
+        let expected_replicate = gray_image!(type: f32,
+            10.0, 16.0;
+            24.0, 30.0);
+
+        // Wrap: at (0, 0) the three out-of-bounds samples wrap onto the far
+        // edges, giving 1*4 + 2*3 + 3*2 + 4*1 = 20. At (1, 1) the whole kernel
+        // lies in bounds (offset centre), so the value is the in-bounds 30.
+        let expected_wrap = gray_image!(type: f32,
+            20.0, 22.0;
+            28.0, 30.0);
+
+        // Constant zero: only in-bounds samples contribute. At (0, 0) just
+        // the centre sample (0, 0) = 1 with weight 1 survives -> 4; at (1, 1)
+        // all four samples are in bounds and sum to 30.
+        let expected_constant = gray_image!(type: f32,
+            4.0, 11.0;
+            14.0, 30.0);
+
+        assert_pixels_eq_within!(
+            filter_with_border::<_, f32, _, Luma<f32>>(&image, kernel, Border::Replicate, |x| x),
+            expected_replicate,
+            1e-6
+        );
+        assert_pixels_eq_within!(
+            filter_with_border::<_, f32, _, Luma<f32>>(&image, kernel, Border::Reflect, |x| x),
+            expected_replicate,
+            1e-6
+        );
+        assert_pixels_eq_within!(
+            filter_with_border::<_, f32, _, Luma<f32>>(&image, kernel, Border::Wrap, |x| x),
+            expected_wrap,
+            1e-6
+        );
+        assert_pixels_eq_within!(
+            filter_with_border::<_, f32, _, Luma<f32>>(
+                &image,
+                kernel,
+                Border::Constant(Luma([0f32])),
+                |x| x
+            ),
+            expected_constant,
+            1e-6
+        );
+    }
+
+    #[test]
+    fn test_default_filter_fns_match_replicate_border_output() {
+        let image = border_test_image();
+        let kernel = border_test_kernel();
+        let k2 = Kernel::new(&[0.1f32, 0.2, 0.3, 0.4], 2, 2);
+
+        assert_pixels_eq!(
+            horizontal_filter(&image, &kernel),
+            horizontal_filter_with_border(&image, &kernel, Border::Replicate)
+        );
+        assert_pixels_eq!(
+            vertical_filter(&image, &kernel),
+            vertical_filter_with_border(&image, &kernel, Border::Replicate)
+        );
+        assert_pixels_eq!(
+            separable_filter_equal(&image, &kernel),
+            separable_filter_equal_with_border(&image, &kernel, Border::Replicate)
+        );
+        let default_2d: Image<Luma<f32>> = filter(&image, k2, |x| x);
+        let bordered_2d: Image<Luma<f32>> =
+            filter_with_border(&image, k2, Border::Replicate, |x| x);
+        assert_pixels_eq!(default_2d, bordered_2d);
+    }
 }
 
 #[cfg(not(miri))]
 #[cfg(test)]
 mod proptests {
     use super::*;
-    use crate::proptest_utils::arbitrary_image;
+    use crate::proptest_utils::{arbitrary_image, arbitrary_image_with};
     use proptest::prelude::*;
 
     proptest! {
@@ -895,6 +1422,30 @@ mod proptests {
         }
 
         #[test]
+        fn proptest_default_filters_match_replicate_border(
+            // Bounded magnitudes keep every accumulation finite: with up to
+            // 30*30*15 samples the running sum stays well within f32 range, so
+            // this isolates border-handling equivalence from floating point
+            // overflow ordering (which can produce NaN payloads that are not
+            // equal to themselves).
+            img in arbitrary_image_with::<Luma<f32>>(-1e3..1e3f32, 1..30, 1..30),
+            ker in proptest::collection::vec(-1e2..1e2f32, 1..15),
+        ) {
+            prop_assert_eq!(
+                horizontal_filter(&img, &ker),
+                horizontal_filter_with_border(&img, &ker, Border::Replicate),
+            );
+            prop_assert_eq!(
+                vertical_filter(&img, &ker),
+                vertical_filter_with_border(&img, &ker, Border::Replicate),
+            );
+            prop_assert_eq!(
+                separable_filter_equal(&img, &ker),
+                separable_filter_equal_with_border(&img, &ker, Border::Replicate),
+            );
+        }
+
+        #[test]
         fn proptest_laplacian_filter(
             img in arbitrary_image::<Luma<u8>>(0..120, 0..120),
         ) {
@@ -929,6 +1480,41 @@ mod proptests {
             let actual = laplacian_filter_parallel(&img);
 
             prop_assert_eq!(actual, expected);
+        }
+
+        #[test]
+        #[cfg(feature = "rayon")]
+        fn proptest_filter_with_border_parallel_matches_serial(
+            img in arbitrary_image::<Luma<u8>>(1..20, 1..20),
+        ) {
+            #[rustfmt::skip]
+            let kernel = Kernel::new(&[
+                -1i32, 0, 1,
+                -2, 0, 2,
+                -1, 0, 1,
+            ], 3, 3);
+            let borders = [
+                Border::Replicate,
+                Border::Wrap,
+                Border::Reflect,
+                Border::Constant(Luma([0u8])),
+            ];
+
+            for border in borders {
+                let expected: Image<Luma<i16>> = filter_with_border(
+                    &img,
+                    kernel,
+                    border,
+                    <i16 as Clamp<i32>>::clamp,
+                );
+                let actual: Image<Luma<i16>> = filter_with_border_parallel(
+                    &img,
+                    kernel,
+                    border,
+                    <i16 as Clamp<i32>>::clamp,
+                );
+                prop_assert_eq!(actual, expected);
+            }
         }
     }
 }

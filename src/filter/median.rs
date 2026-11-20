@@ -1,4 +1,5 @@
-use crate::definitions::Image;
+use crate::definitions::{Image, border_coord};
+use crate::geometric_transformations::Border;
 use image::{GenericImageView, Pixel};
 use std::cmp::{max, min};
 
@@ -107,6 +108,88 @@ use std::cmp::{max, min};
 /// ```
 #[must_use = "the function does not modify the original image"]
 pub fn median_filter<P>(image: &Image<P>, x_radius: u32, y_radius: u32) -> Image<P>
+where
+    P: Pixel<Subpixel = u8>,
+{
+    median_filter_with_border(image, x_radius, y_radius, Border::Replicate)
+}
+
+/// Applies a median filter of given dimensions to an image, with boundary
+/// handling controlled by `border`. Each output pixel is the median of the
+/// pixels in a `(2 * x_radius + 1) * (2 * y_radius + 1)` kernel of pixels in
+/// the image extended according to `border`.
+///
+/// For [`Border::Constant`] the constant pixel itself fills out-of-bounds
+/// positions of the kernel window. Channels are handled independently.
+#[must_use = "the function does not modify the original image"]
+pub fn median_filter_with_border<P>(
+    image: &Image<P>,
+    x_radius: u32,
+    y_radius: u32,
+    border: Border<P>,
+) -> Image<P>
+where
+    P: Pixel<Subpixel = u8>,
+{
+    let (width, height) = image.dimensions();
+
+    // Safety note: we rely on image dimensions being non-zero for uncheched indexing to be in bounds
+    if width == 0 || height == 0 {
+        return image.clone();
+    }
+
+    // The sliding histogram implementation below only supports the replicate policy.
+    if matches!(border, Border::Replicate) {
+        return median_filter_replicate(image, x_radius, y_radius);
+    }
+
+    let num_channels = P::CHANNEL_COUNT as usize;
+    let window_len = (2 * x_radius + 1) as usize * (2 * y_radius + 1) as usize;
+    let mut out = Image::<P>::new(width, height);
+
+    for y in 0..height {
+        for x in 0..width {
+            let mut neighbors: Vec<[u8; 4]> = Vec::with_capacity(window_len);
+
+            for dy in 0..(2 * y_radius + 1) as i64 {
+                let sy = y as i64 + dy - y_radius as i64;
+                for dx in 0..(2 * x_radius + 1) as i64 {
+                    let sx = x as i64 + dx - x_radius as i64;
+                    let sample = match (
+                        border_coord(sx, width as i64, &border),
+                        border_coord(sy, height as i64, &border),
+                    ) {
+                        (Some(px), Some(py)) => unsafe {
+                            image.unsafe_get_pixel(px as u32, py as u32)
+                        },
+                        (None, _) | (_, None) => match border {
+                            Border::Constant(p) => p,
+                            // `border_coord` only returns `None` for a constant border.
+                            _ => unreachable!(),
+                        },
+                    };
+                    let mut channels = [0u8; 4];
+                    channels[..num_channels].copy_from_slice(sample.channels());
+                    neighbors.push(channels);
+                }
+            }
+
+            let mut result = *out.get_pixel_mut(x, y);
+            for c in 0..num_channels {
+                let mut values: Vec<u8> = neighbors.iter().map(|p| p[c]).collect();
+                values.sort_unstable();
+                // Matches the median rule used by `median_filter`: the element
+                // at index `len / 2` of the sorted window.
+                result.channels_mut()[c] = values[window_len / 2];
+            }
+            out.put_pixel(x, y, result);
+        }
+    }
+
+    out
+}
+
+fn median_filter_replicate<P>(image: &Image<P>, x_radius: u32, y_radius: u32) -> Image<P>
 where
     P: Pixel<Subpixel = u8>,
 {
@@ -420,6 +503,121 @@ mod benches {
     bench_median_filter!(bench_median_filter_s100_rx1_ry8, side: 100, x_radius: 1,y_radius: 8);
     bench_median_filter!(bench_median_filter_s100_rx4_ry8, side: 100, x_radius: 4,y_radius: 1);
     bench_median_filter!(bench_median_filter_s100_rx8_ry1, side: 100, x_radius: 8,y_radius: 1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{GrayImage, Luma};
+
+    #[test]
+    fn test_median_filter_border_modes_match_hand_computed_reference() {
+        let image = gray_image!(
+            1, 2, 3;
+            4, 5, 6;
+            7, 8, 9);
+
+        // Radius 1 on a 3-wide image: reflect and replicate coincide.
+        // Median rule is sorted_window[window_len / 2].
+        let expected_replicate = gray_image!(
+            2, 3, 3;
+            4, 5, 6;
+            7, 7, 8);
+        // Wrap: every 3x3 window covers the whole image, median 5.
+        let expected_wrap = gray_image!(
+            5, 5, 5;
+            5, 5, 5;
+            5, 5, 5);
+        // Constant zero: corner windows contain four image values and five
+        // zeros, so the median (index 4) is zero.
+        let expected_constant = gray_image!(
+            0, 2, 0;
+            2, 5, 3;
+            0, 5, 0);
+
+        assert_pixels_eq!(
+            median_filter_with_border(&image, 1, 1, Border::Replicate),
+            expected_replicate
+        );
+        assert_pixels_eq!(
+            median_filter_with_border(&image, 1, 1, Border::Reflect),
+            expected_replicate
+        );
+        assert_pixels_eq!(
+            median_filter_with_border(&image, 1, 1, Border::Wrap),
+            expected_wrap
+        );
+        assert_pixels_eq!(
+            median_filter_with_border(&image, 1, 1, Border::Constant(Luma([0u8]))),
+            expected_constant
+        );
+    }
+
+    #[test]
+    fn test_median_filter_reflect_distinguished_from_replicate() {
+        // Radius 2 reaches far enough past the edge for reflection to differ
+        // from replication. Values below are hand-checked medians of the
+        // explicitly extended 5x5 windows (median at index 12 of 25).
+        let image = gray_image!(
+            1, 2, 3;
+            4, 5, 6;
+            7, 8, 9);
+
+        let expected_replicate = gray_image!(
+            3, 3, 3;
+            4, 5, 6;
+            7, 7, 7);
+        let expected_reflect = gray_image!(
+            4, 4, 5;
+            5, 5, 5;
+            5, 6, 6);
+        let expected_wrap = gray_image!(
+            6, 6, 5;
+            5, 5, 5;
+            5, 4, 4);
+
+        assert_pixels_eq!(
+            median_filter_with_border(&image, 2, 2, Border::Replicate),
+            expected_replicate
+        );
+        assert_pixels_eq!(
+            median_filter_with_border(&image, 2, 2, Border::Reflect),
+            expected_reflect
+        );
+        assert_pixels_eq!(
+            median_filter_with_border(&image, 2, 2, Border::Wrap),
+            expected_wrap
+        );
+    }
+
+    #[test]
+    fn test_default_median_filter_matches_replicate_border_output() {
+        let image = gray_image!(
+            1, 2, 3, 4;
+            5, 6, 7, 8);
+
+        assert_pixels_eq!(
+            median_filter(&image, 1, 1),
+            median_filter_with_border(&image, 1, 1, Border::Replicate)
+        );
+        assert_pixels_eq!(
+            median_filter(&image, 2, 1),
+            median_filter_with_border(&image, 2, 1, Border::Replicate)
+        );
+    }
+
+    #[test]
+    fn test_median_filter_border_handles_empty_images() {
+        let empty = GrayImage::new(0, 0);
+        for border in [
+            Border::Replicate,
+            Border::Reflect,
+            Border::Wrap,
+            Border::Constant(Luma([0u8])),
+        ] {
+            assert_pixels_eq!(median_filter_with_border(&empty, 1, 1, border), empty);
+        }
+    }
 }
 
 #[cfg(not(miri))]

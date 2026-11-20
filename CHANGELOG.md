@@ -1,5 +1,10 @@
 # Change Log
 
+## Unreleased
+
+New features:
+* Add `Border::Reflect` and unify filter boundary handling on the shared `Border` semantics. New `*_with_border` variants of `filter`, `filter_clamped`, `separable_filter`, `separable_filter_equal`, `horizontal_filter`, `vertical_filter`, `box_filter`, `median_filter` and `bilateral_filter` accept `Border::Constant`, `Border::Replicate`, `Border::Wrap` and `Border::Reflect`. Existing functions keep their previous (replicate / pad-by-continuity) behaviour unchanged.
+
 ## [0.27.0] - 2026-06-02
 
 [0.27.0]: https://github.com/image-rs/imageproc/releases/tag/v0.27.0
