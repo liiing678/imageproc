@@ -883,7 +883,7 @@ where
         let p3 = px3.channels()[i].into();
         #[rustfmt::skip]
         let pval = p1 + 0.5 * x * (p2 - p0 + x * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + x * (3.0 * (p1 - p2) + p3 - p0)));
-        outp.channels_mut()[i] = <P as Pixel>::Subpixel::clamp(pval);
+        outp.channels_mut()[i] = <P as Pixel>::Subpixel::clamp(pval + 0.5);
     }
 
     outp
@@ -894,9 +894,10 @@ where
     P: Pixel,
     <P as Pixel>::Subpixel: Into<f32> + Clamp<f32>,
 {
-    let left = x.floor() as i64 - 1;
+    const EPS: f32 = 1e-5;
+    let left = (x + EPS).floor() as i64 - 1;
     // let right = left + 4;
-    let top = y.floor() as i64 - 1;
+    let top = (y + EPS).floor() as i64 - 1;
     let bottom = top + 4;
 
     let x_weight = x - (left as f32 + 1f32);
@@ -940,15 +941,15 @@ where
     P::Subpixel: Into<f32> + Clamp<f32>,
 {
     let top = top_left.map2(top_right, |u, v| {
-        P::Subpixel::clamp((1f32 - right_weight) * u.into() + right_weight * v.into())
+        P::Subpixel::clamp((1f32 - right_weight) * u.into() + right_weight * v.into() + 0.5)
     });
 
     let bottom = bottom_left.map2(bottom_right, |u, v| {
-        P::Subpixel::clamp((1f32 - right_weight) * u.into() + right_weight * v.into())
+        P::Subpixel::clamp((1f32 - right_weight) * u.into() + right_weight * v.into() + 0.5)
     });
 
     top.map2(&bottom, |u, v| {
-        P::Subpixel::clamp((1f32 - bottom_weight) * u.into() + bottom_weight * v.into())
+        P::Subpixel::clamp((1f32 - bottom_weight) * u.into() + bottom_weight * v.into() + 0.5)
     })
 }
 
@@ -957,9 +958,15 @@ where
     P: Pixel,
     <P as Pixel>::Subpixel: Into<f32> + Clamp<f32>,
 {
-    let left = x.floor() as i64;
+    // Add a tiny epsilon before flooring to counteract floating-point errors
+    // in the backward mapping (e.g. sin(pi/2) != 0 exactly in f32).
+    // Without this, floor(1.0 - eps) = 0 instead of 1, shifting the 2x2
+    // neighbourhood one pixel left/up and causing wrap-around artifacts
+    // with Border::Replicate.
+    const EPS: f32 = 1e-5;
+    let left = (x + EPS).floor() as i64;
     let right = left + 1;
-    let top = y.floor() as i64;
+    let top = (y + EPS).floor() as i64;
     let bottom = top + 1;
 
     let right_weight = x - left as f32;
@@ -1495,6 +1502,158 @@ mod tests {
 
         let p = Projection::from_control_points(from, to);
         p.unwrap();
+    }
+
+    // Regression: warp (new buffer) and warp_into (reused buffer) must
+    // return pixel-identical results.
+    #[test]
+    fn regression_warp_into_matches_warp() {
+        let image = gray_image!(
+            01, 02, 03, 04;
+            11, 12, 13, 14;
+            21, 22, 23, 24);
+
+        let projection = Projection::translate(2.0, 1.5)
+            * Projection::rotate(17f32.to_radians())
+            * Projection::translate(-2.0, -1.5);
+
+        let warped = warp(
+            &image,
+            projection,
+            Interpolation::Bilinear,
+            Border::Constant(Luma([0u8])),
+        );
+
+        let mut reused = Image::<Luma<u8>>::from_pixel(4, 3, Luma([255u8]));
+        warp_into(
+            &image,
+            projection,
+            Interpolation::Bilinear,
+            Border::Constant(Luma([0u8])),
+            &mut reused,
+        );
+
+        assert_pixels_eq!(warped, reused);
+    }
+
+    // Regression: crop-then-rotate corner integrity.
+    // warp-flow: crop(8,9,40,31);rotate17;fill-green;affine;compare
+    // Floating-point errors in the backward mapping caused floor() to
+    // misidentify the interpolation neighbourhood near boundaries,
+    // making crop->rotate corners inconsistent with the equivalent
+    // warp (affine entry) path.  The EPS guard in interpolate_{bilinear,bicubic}
+    // and +0.5 rounding in blend_* fix this.
+    #[test]
+    fn regression_crop_rotate_consistent_boundary_nearest() {
+        let image = gray_image!(
+            00, 01, 02, 03, 04, 05, 06, 07, 08, 09;
+            10, 11, 12, 13, 14, 15, 16, 17, 18, 19;
+            20, 21, 22, 23, 24, 25, 26, 27, 28, 29;
+            30, 31, 32, 33, 34, 35, 36, 37, 38, 39;
+            40, 41, 42, 43, 44, 45, 46, 47, 48, 49;
+            50, 51, 52, 53, 54, 55, 56, 57, 58, 59;
+            60, 61, 62, 63, 64, 65, 66, 67, 68, 69;
+            70, 71, 72, 73, 74, 75, 76, 77, 78, 79;
+            80, 81, 82, 83, 84, 85, 86, 87, 88, 89;
+            90, 91, 92, 93, 94, 95, 96, 97, 98, 99);
+
+        let green = 200u8;
+
+        // --- Path A: crop -> rotate_about_center -> warp(identity) ---
+        let cropped = crate::compose::crop(
+            &image,
+            image::math::Rect { x: 1, y: 1, width: 8, height: 8 },
+        );
+        let rotated_a = rotate_about_center(
+            &cropped,
+            17f32.to_radians(),
+            Interpolation::Nearest,
+            Border::Constant(Luma([green])),
+        );
+        // identity warp to exercise the affine entry path
+        let id = Projection::translate(0.0, 0.0);
+        let result_a = warp(
+            &rotated_a,
+            id,
+            Interpolation::Nearest,
+            Border::Constant(Luma([green])),
+        );
+
+        // --- Path B: same projection built manually, passed to warp ---
+        let (cw, ch) = cropped.dimensions();
+        let cx = cw as f32 / 2.0;
+        let cy = ch as f32 / 2.0;
+        let manual_proj = Projection::translate(cx, cy)
+            * Projection::rotate(17f32.to_radians())
+            * Projection::translate(-cx, -cy);
+        let result_b = warp(
+            &cropped,
+            manual_proj,
+            Interpolation::Nearest,
+            Border::Constant(Luma([green])),
+        );
+
+        // Path A (rotate entry) and Path B (warp/affine entry) must match.
+        assert_pixels_eq!(result_a, result_b);
+
+        // Check four corners of result_a
+        let (w, h) = result_a.dimensions();
+        let tl = result_a.get_pixel(0, 0)[0];
+        let tr = result_a.get_pixel(w - 1, 0)[0];
+        let bl = result_a.get_pixel(0, h - 1)[0];
+        let br = result_a.get_pixel(w - 1, h - 1)[0];
+
+        // Corners of a rotated 8x8 image: some map outside -> green fill
+        assert!(
+            tl == green || tr == green || bl == green || br == green,
+            "at least one corner should fall outside the rotated region and get green fill"
+        );
+    }
+
+    #[test]
+    fn regression_crop_rotate_consistent_boundary_bilinear() {
+        let image = gray_image!(
+            00, 01, 02, 03, 04, 05, 06, 07, 08, 09;
+            10, 11, 12, 13, 14, 15, 16, 17, 18, 19;
+            20, 21, 22, 23, 24, 25, 26, 27, 28, 29;
+            30, 31, 32, 33, 34, 35, 36, 37, 38, 39;
+            40, 41, 42, 43, 44, 45, 46, 47, 48, 49;
+            50, 51, 52, 53, 54, 55, 56, 57, 58, 59;
+            60, 61, 62, 63, 64, 65, 66, 67, 68, 69;
+            70, 71, 72, 73, 74, 75, 76, 77, 78, 79;
+            80, 81, 82, 83, 84, 85, 86, 87, 88, 89;
+            90, 91, 92, 93, 94, 95, 96, 97, 98, 99);
+
+        let green = 200u8;
+
+        let cropped = crate::compose::crop(
+            &image,
+            image::math::Rect { x: 1, y: 1, width: 8, height: 8 },
+        );
+
+        // Path A: rotate entry
+        let rotated_a = rotate_about_center(
+            &cropped,
+            17f32.to_radians(),
+            Interpolation::Bilinear,
+            Border::Constant(Luma([green])),
+        );
+
+        // Path B: warp/affine entry with equivalent projection
+        let (cw, ch) = cropped.dimensions();
+        let cx = cw as f32 / 2.0;
+        let cy = ch as f32 / 2.0;
+        let manual_proj = Projection::translate(cx, cy)
+            * Projection::rotate(17f32.to_radians())
+            * Projection::translate(-cx, -cy);
+        let result_b = warp(
+            &cropped,
+            manual_proj,
+            Interpolation::Bilinear,
+            Border::Constant(Luma([green])),
+        );
+
+        assert_pixels_eq!(rotated_a, result_b);
     }
 }
 
