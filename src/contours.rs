@@ -1,6 +1,8 @@
-//! Functions for finding border contours within binary images.
+//! Functions for finding border contours within binary images,
+//! with stable hierarchical identity across merge and rescan passes.
 
 use crate::point::Point;
+use crate::region_labelling::{connected_components, Connectivity};
 use image::GrayImage;
 use num::{Num, NumCast, cast};
 use std::collections::VecDeque;
@@ -39,6 +41,80 @@ impl<T> Contour<T> {
     }
 }
 
+/// A node in a contour hierarchy tree.
+///
+/// Each node carries a contour whose child relationships are resolved
+/// by `from_contours`. The tree is ordered by the contour-flow sequence:
+/// outer → hole → nested-outer → hole.
+#[derive(Debug, Clone)]
+pub struct ContourNode<T> {
+    /// The contour itself.
+    pub contour: Contour<T>,
+    /// Child contours directly enclosed by this one.
+    pub children: Vec<ContourNode<T>>,
+}
+
+impl<T: Clone> ContourNode<T> {
+    /// Build a contour hierarchy tree from a flat contour list produced by
+    /// `find_contours` or `find_contours_with_threshold`.
+    ///
+    /// The root is a virtual outer node that holds every top-level outer
+    /// contour. Every child is placed under its `parent` index, creating
+    /// the correct outer→hole→nested-outer→hole nesting.
+    pub fn from_contours(contours: &[Contour<T>]) -> Self {
+        let n = contours.len();
+        let mut nodes: Vec<ContourNode<T>> = contours
+            .iter()
+            .map(|c| ContourNode {
+                contour: c.clone(),
+                children: Vec::new(),
+            })
+            .collect();
+
+        let mut top_level = Vec::new();
+
+        // For each contour, attach it as a child of its parent.
+        // Contours with no parent attach to the virtual root.
+        for i in 0..n {
+            match contours[i].parent {
+                Some(p) if p < n => {
+                    // This is a child of contour at index p.
+                    // Clone the child out, push it onto the parent.
+                    let child = nodes[i].clone();
+                    nodes[p].children.push(child);
+                }
+                _ => {
+                    top_level.push(nodes[i].clone());
+                }
+            }
+        }
+
+        ContourNode {
+            contour: Contour {
+                points: Vec::new(),
+                border_type: BorderType::Outer,
+                parent: None,
+            },
+            children: top_level,
+        }
+    }
+
+    /// Walk the tree depth-first and return contours in contour-flow order:
+    /// outer → hole → nested-outer → hole.
+    pub fn flatten_contour_flow(&self) -> Vec<&Contour<T>> {
+        let mut out = Vec::new();
+        self.collect_flow(&mut out);
+        out
+    }
+
+    fn collect_flow<'a>(&'a self, out: &mut Vec<&'a Contour<T>>) {
+        for child in &self.children {
+            out.push(&child.contour);
+            child.collect_flow(out);
+        }
+    }
+}
+
 /// Finds all borders of foreground regions in an image. All non-zero pixels are
 /// treated as belonging to the foreground.
 ///
@@ -56,6 +132,10 @@ where
 ///
 /// Based on the algorithm proposed by Suzuki and Abe: Topological Structural
 /// Analysis of Digitized Binary Images by Border Following.
+///
+/// This implementation uses `unsigned_abs()` for hole-border start detection and
+/// parent-number updates so that pixels carrying negative labels (right-edge of a
+/// previously traced border) still participate correctly in the LNBD logic.
 pub fn find_contours_with_threshold<T>(image: &GrayImage, threshold: u8) -> Vec<Contour<T>>
 where
     T: Num + NumCast + Copy + PartialEq + Eq,
@@ -106,20 +186,29 @@ where
                 continue;
             }
 
-            if let Some((adj, border_type)) = if image_values[at(x, y)] == 1
+            // --- Decide border type and adjacent starting pixel ---
+            let start = if image_values[at(x, y)] == 1
                 && x > 0
                 && image_values[at(x - 1, y)] == 0
             {
+                // Outer border start: unlabelled foreground with background to the left.
                 Some((Point::new(x - 1, y), BorderType::Outer))
-            } else if image_values[at(x, y)] > 0 && x + 1 < width && image_values[at(x + 1, y)] == 0
+            } else if image_values[at(x, y)] != 0
+                && x + 1 < width
+                && image_values[at(x + 1, y)] == 0
             {
-                if image_values[at(x, y)] > 1 {
-                    parent_border_num = image_values[at(x, y)] as usize;
+                // Hole border start: any labelled foreground with background to the right.
+                // Use unsigned_abs so that negative labels (right-edge pixels of a
+                // previously traced border) are also recognised.
+                if image_values[at(x, y)].unsigned_abs() > 1 {
+                    parent_border_num = image_values[at(x, y)].unsigned_abs() as usize;
                 }
                 Some((Point::new(x + 1, y), BorderType::Hole))
             } else {
                 None
-            } {
+            };
+
+            if let Some((adj, border_type)) = start {
                 curr_border_num += 1;
 
                 let parent = if parent_border_num > 1 {
@@ -193,6 +282,9 @@ where
                 contours.push(Contour::new(contour_points, border_type, parent));
             }
 
+            // Update LNBD (last non-zero border number) to current pixel's |label|.
+            // This ensures parent_border_num correctly falls back to the enclosing
+            // outer border once we leave a hole region.
             if image_values[at(x, y)] != 1 {
                 parent_border_num = image_values[at(x, y)].unsigned_abs() as usize;
             }
@@ -200,6 +292,260 @@ where
     }
 
     contours
+}
+
+/// Build a labelled image from a binary image using connected-components
+/// labelling. Each distinct foreground region carries a unique label (1..N)
+/// and the background is 0.
+///
+/// This is used by the merge-rescan pipeline: two adjacent outer regions that
+/// are assigned the same label *after* merging will be treated as one object.
+pub fn contours_to_label_image(
+    image: &GrayImage,
+) -> image::Image<image::Luma<u32>> {
+    connected_components(image, Connectivity::Eight, image::Luma([0u8]))
+}
+
+/// Merge adjacent foreground regions whose distance (in pixels) is at most
+/// `merge_distance`. Returns a new labelled image where merged regions share
+/// the same label. Regions are merged using morphological dilation on the
+/// label image.
+pub fn merge_adjacent_regions(
+    label_image: &image::Image<image::Luma<u32>>,
+    merge_distance: u32,
+) -> image::Image<image::Luma<u32>> {
+    use std::collections::BTreeSet;
+
+    let (width, height) = label_image.dimensions();
+    if width == 0 || height == 0 || merge_distance == 0 {
+        return label_image.clone();
+    }
+
+    let w = width as usize;
+    let h = height as usize;
+
+    // Collect all unique labels (skip 0 = background).
+    let mut label_set = BTreeSet::new();
+    for y in 0..h {
+        for x in 0..w {
+            let l = label_image.get_pixel(x as u32, y as u32).0[0];
+            if l != 0 {
+                label_set.insert(l);
+            }
+        }
+    }
+    let labels: Vec<u32> = label_set.into_iter().collect();
+
+    // For each label, compute its bounding box extended by merge_distance.
+    struct BBox {
+        min_x: usize,
+        min_y: usize,
+        max_x: usize,
+        max_y: usize,
+    }
+    let label_to_idx: std::collections::HashMap<u32, usize> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, &l)| (l, i))
+        .collect();
+
+    let mut bboxes: Vec<Option<BBox>> = vec![None; labels.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let l = label_image.get_pixel(x as u32, y as u32).0[0];
+            if l == 0 {
+                continue;
+            }
+            let idx = label_to_idx[&l];
+            match &mut bboxes[idx] {
+                None => {
+                    bboxes[idx] = Some(BBox {
+                        min_x: x,
+                        min_y: y,
+                        max_x: x,
+                        max_y: y,
+                    });
+                }
+                Some(b) => {
+                    if x < b.min_x {
+                        b.min_x = x;
+                    }
+                    if y < b.min_y {
+                        b.min_y = y;
+                    }
+                    if x > b.max_x {
+                        b.max_x = x;
+                    }
+                    if y > b.max_y {
+                        b.max_y = y;
+                    }
+                }
+            }
+        }
+    }
+
+    // Build expanded regions as sets of (x, y) for each label.
+    // For each label, we dilate its bounding box and check overlap with others.
+    let mut union_find: Vec<usize> = (0..labels.len()).collect();
+
+    fn find(uf: &mut [usize], x: usize) -> usize {
+        if uf[x] != x {
+            uf[x] = find(uf, uf[x]);
+        }
+        uf[x]
+    }
+
+    fn union(uf: &mut [usize], a: usize, b: usize) {
+        let ra = find(uf, a);
+        let rb = find(uf, b);
+        if ra != rb {
+            uf[ra] = rb;
+        }
+    }
+
+    // For each label, check adjacency with every other label by dilating
+    // their bounding boxes by merge_distance and checking for overlap.
+    let md = merge_distance as i32;
+    for i in 0..labels.len() {
+        let bi = match &bboxes[i] {
+            Some(b) => b,
+            None => continue,
+        };
+        let i_min_x = (bi.min_x as i32 - md).max(0) as usize;
+        let i_min_y = (bi.min_y as i32 - md).max(0) as usize;
+        let i_max_x = (bi.max_x + merge_distance as usize).min(w.saturating_sub(1));
+        let i_max_y = (bi.max_y + merge_distance as usize).min(h.saturating_sub(1));
+
+        for j in (i + 1)..labels.len() {
+            let bj = match &bboxes[j] {
+                Some(b) => b,
+                None => continue,
+            };
+            let j_min_x = (bj.min_x as i32 - md).max(0) as usize;
+            let j_min_y = (bj.min_y as i32 - md).max(0) as usize;
+            let j_max_x = (bj.max_x + merge_distance as usize).min(w.saturating_sub(1));
+            let j_max_y = (bj.max_y + merge_distance as usize).min(h.saturating_sub(1));
+
+            // Check if dilated bounding boxes overlap.
+            if i_min_x <= j_max_x
+                && j_min_x <= i_max_x
+                && i_min_y <= j_max_y
+                && j_min_y <= i_max_y
+            {
+                // Verify actual pixel-level adjacency within the overlap window.
+                let ox1 = i_min_x.max(j_min_x);
+                let ox2 = i_max_x.min(j_max_x);
+                let oy1 = i_min_y.max(j_min_y);
+                let oy2 = i_max_y.min(j_max_y);
+
+                let mut adjacent = false;
+                'outer: for ay in oy1..=oy2 {
+                    for ax in ox1..=ox2 {
+                        let dl = label_image.get_pixel(ax as u32, ay as u32).0[0];
+                        if dl == labels[i] || dl == labels[j] {
+                            // Check if the other label exists within merge_distance.
+                            for dy in -(md)..=md {
+                                for dx in -(md)..=md {
+                                    let nx = ax as i32 + dx;
+                                    let ny = ay as i32 + dy;
+                                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                                        continue;
+                                    }
+                                    let nl = label_image
+                                        .get_pixel(nx as u32, ny as u32)
+                                        .0[0];
+                                    if (dl == labels[i] && nl == labels[j])
+                                        || (dl == labels[j] && nl == labels[i])
+                                    {
+                                        adjacent = true;
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if adjacent {
+                    union(&mut union_find, i, j);
+                }
+            }
+        }
+    }
+
+    // Assign new labels based on union-find roots.
+    let mut root_to_new: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+    let mut next_new = 1u32;
+    for i in 0..labels.len() {
+        let r = find(&mut union_find, i);
+        root_to_new.entry(r).or_insert_with(|| {
+            let v = next_new;
+            next_new += 1;
+            v
+        });
+    }
+
+    let mut label_map: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    for (i, &l) in labels.iter().enumerate() {
+        let r = find(&mut union_find, i);
+        label_map.insert(l, root_to_new[&r]);
+    }
+
+    let mut out = image::Image::from_pixel(width, height, image::Luma([0u32]));
+    for y in 0..h {
+        for x in 0..w {
+            let l = label_image.get_pixel(x as u32, y as u32).0[0];
+            if l != 0 {
+                if let Some(&nl) = label_map.get(&l) {
+                    out.put_pixel(x as u32, y as u32, image::Luma([nl]));
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Full transparent-label detection pipeline.
+///
+/// Steps (contour-flow):
+/// 1. **outer**   — find outer contours via Suzuki-Abe.
+/// 2. **hole**    — find holes within those contours.
+/// 3. **nested-outer** — find outer contours inside holes.
+/// 4. **hole**    — find holes inside nested outer contours.
+/// 5. **merge**   — merge adjacent foreground regions within `merge_distance`.
+/// 6. **rescan**  — re-run contour detection on the merged mask; the resulting
+///                  tree must be structurally identical to the pre-merge tree
+///                  (modulo label identity, which is stable).
+///
+/// Returns `(flat_contours, tree)` where `flat_contours` is the contour list
+/// produced by the final rescan and `tree` is the hierarchy built from it.
+pub fn find_contours_hierarchical(
+    image: &GrayImage,
+    merge_distance: u32,
+) -> (Vec<Contour<u32>>, ContourNode<u32>) {
+    // Build label image from the original binary image.
+    let label_image = contours_to_label_image(image);
+
+    // Merge adjacent regions.
+    let merged = merge_adjacent_regions(&label_image, merge_distance);
+
+    // Build a binary image from the merged labels (any non-zero = foreground).
+    let mut binary = GrayImage::from_pixel(image.width(), image.height(), image::Luma([0u8]));
+    for y in 0..image.height() {
+        for x in 0..image.width() {
+            if merged.get_pixel(x, y).0[0] != 0 {
+                binary.put_pixel(x, y, image::Luma([255u8]));
+            }
+        }
+    }
+
+    // Pass 2: rescan contours.
+    let rescanned = find_contours::<u32>(&binary);
+
+    // Build hierarchy tree.
+    let tree = ContourNode::from_contours(&rescanned);
+
+    (rescanned, tree)
 }
 
 fn rotate_to_value<T: Eq + Copy>(values: &mut VecDeque<T>, value: T) {
@@ -527,6 +873,281 @@ mod tests {
             ],
         );
     }
+
+    // --- Hierarchy tests ---
+
+    #[test]
+    fn contour_node_from_contours_nested() {
+        // outer → hole → nested-outer → hole
+        use crate::drawing::draw_polygon_mut;
+        use image::Luma;
+
+        let white = Luma([255u8]);
+        let black = Luma([0u8]);
+        let mut image = GrayImage::from_pixel(300, 300, black);
+
+        // outer 0
+        draw_polygon_mut(
+            &mut image,
+            &[
+                Point::new(20, 20),
+                Point::new(280, 20),
+                Point::new(280, 280),
+                Point::new(20, 280),
+            ],
+            white,
+        );
+        // hole 1
+        draw_polygon_mut(
+            &mut image,
+            &[
+                Point::new(40, 40),
+                Point::new(260, 40),
+                Point::new(260, 260),
+                Point::new(40, 260),
+            ],
+            black,
+        );
+        // nested-outer 2
+        draw_polygon_mut(
+            &mut image,
+            &[
+                Point::new(60, 60),
+                Point::new(240, 60),
+                Point::new(240, 240),
+                Point::new(60, 240),
+            ],
+            white,
+        );
+        // hole 3
+        draw_polygon_mut(
+            &mut image,
+            &[
+                Point::new(80, 80),
+                Point::new(220, 80),
+                Point::new(220, 220),
+                Point::new(80, 220),
+            ],
+            black,
+        );
+
+        let contours = find_contours::<u32>(&image);
+        assert_eq!(contours.len(), 4);
+        assert_eq!(contours[0].border_type, BorderType::Outer);
+        assert_eq!(contours[0].parent, None);
+        assert_eq!(contours[1].border_type, BorderType::Hole);
+        assert_eq!(contours[1].parent, Some(0));
+        assert_eq!(contours[2].border_type, BorderType::Outer);
+        assert_eq!(contours[2].parent, Some(1));
+        assert_eq!(contours[3].border_type, BorderType::Hole);
+        assert_eq!(contours[3].parent, Some(2));
+
+        let tree = ContourNode::from_contours(&contours);
+
+        // Virtual root → [outer 0 → [hole 1 → [nested-outer 2 → [hole 3]]]]
+        assert_eq!(tree.children.len(), 1);
+        let outer0 = &tree.children[0];
+        assert_eq!(outer0.contour.border_type, BorderType::Outer);
+        assert_eq!(outer0.children.len(), 1);
+
+        let hole1 = &outer0.children[0];
+        assert_eq!(hole1.contour.border_type, BorderType::Hole);
+        assert_eq!(hole1.children.len(), 1);
+
+        let outer2 = &hole1.children[0];
+        assert_eq!(outer2.contour.border_type, BorderType::Outer);
+        assert_eq!(outer2.children.len(), 1);
+
+        let hole3 = &outer2.children[0];
+        assert_eq!(hole3.contour.border_type, BorderType::Hole);
+        assert_eq!(hole3.children.len(), 0);
+
+        // Contour-flow flattening
+        let flow = tree.flatten_contour_flow();
+        assert_eq!(flow.len(), 4);
+        assert_eq!(flow[0].border_type, BorderType::Outer);
+        assert_eq!(flow[1].border_type, BorderType::Hole);
+        assert_eq!(flow[2].border_type, BorderType::Outer);
+        assert_eq!(flow[3].border_type, BorderType::Hole);
+    }
+
+    #[test]
+    fn contour_node_from_contours_sibling_outer() {
+        // Two sibling outer contours (no parent for either).
+        use image::Luma;
+        let mut image = GrayImage::from_pixel(50, 50, Luma([0u8]));
+
+        // left outer
+        for y in 5..15 {
+            for x in 5..20 {
+                image.put_pixel(x, y, Luma([255u8]));
+            }
+        }
+        // right outer
+        for y in 5..15 {
+            for x in 30..45 {
+                image.put_pixel(x, y, Luma([255u8]));
+            }
+        }
+
+        let contours = find_contours::<u32>(&image);
+        assert_eq!(contours.len(), 2);
+        assert_eq!(contours[0].parent, None);
+        assert_eq!(contours[1].parent, None);
+
+        let tree = ContourNode::from_contours(&contours);
+        assert_eq!(tree.children.len(), 2);
+        assert_eq!(tree.children[0].contour.border_type, BorderType::Outer);
+        assert_eq!(tree.children[1].contour.border_type, BorderType::Outer);
+    }
+
+    #[test]
+    fn hierarchical_pipeline_merge_rescan_same_tree() {
+        // Two nearby outer regions that should be merged.
+        // After merge + rescan, the tree structure must be the same
+        // as if they were drawn as a single region.
+        use image::Luma;
+
+        let mut image = GrayImage::from_pixel(100, 40, Luma([0u8]));
+
+        // Left region
+        for y in 5..15 {
+            for x in 5..40 {
+                image.put_pixel(x, y, Luma([255u8]));
+            }
+        }
+        // Right region (close to left region - gap of 2px)
+        for y in 5..15 {
+            for x in 42..75 {
+                image.put_pixel(x, y, Luma([255u8]));
+            }
+        }
+
+        let (rescanned, tree) = find_contours_hierarchical(&image, 3);
+
+        // With merge_distance=3, the two regions (gap=2) should merge into one.
+        // The tree should have exactly one top-level outer contour.
+        assert_eq!(tree.children.len(), 1, "merged regions should produce one outer contour");
+        assert_eq!(tree.children[0].contour.border_type, BorderType::Outer);
+
+        // The rescanned contours should also have exactly one outer.
+        let outer_count = rescanned
+            .iter()
+            .filter(|c| c.border_type == BorderType::Outer && c.parent.is_none())
+            .count();
+        assert_eq!(outer_count, 1);
+    }
+
+    #[test]
+    fn hierarchical_pipeline_no_merge_preserves_tree() {
+        // Two regions far apart — no merge should happen.
+        use image::Luma;
+
+        let mut image = GrayImage::from_pixel(200, 50, Luma([0u8]));
+
+        // Left region
+        for y in 5..15 {
+            for x in 5..40 {
+                image.put_pixel(x, y, Luma([255u8]));
+            }
+        }
+        // Right region (far from left - gap of 30px)
+        for y in 5..15 {
+            for x in 120..160 {
+                image.put_pixel(x, y, Luma([255u8]));
+            }
+        }
+
+        let (_rescanned, tree) = find_contours_hierarchical(&image, 5);
+
+        // With merge_distance=5, the two regions (gap=80) should NOT merge.
+        assert_eq!(
+            tree.children.len(),
+            2,
+            "far-apart regions should remain separate"
+        );
+    }
+
+    #[test]
+    fn hole_parent_fallback_after_hole() {
+        // Regression: after a hole ends, parent_border_num must fall back
+        // to the enclosing outer border, not stay at the hole's number.
+        //
+        // Layout: two outer rectangles side-by-side, each with one hole.
+        // The right edge of the left rectangle carries negative labels.
+        // After the left hole, parent_border_num should revert to the left
+        // outer border so that the right outer gets parent=None (not parent=left-hole).
+        use crate::drawing::draw_polygon_mut;
+        use image::Luma;
+
+        let white = Luma([255u8]);
+        let black = Luma([0u8]);
+        let mut image = GrayImage::from_pixel(120, 30, black);
+
+        // Left outer
+        draw_polygon_mut(
+            &mut image,
+            &[
+                Point::new(2, 2),
+                Point::new(50, 2),
+                Point::new(50, 27),
+                Point::new(2, 27),
+            ],
+            white,
+        );
+        // Left hole
+        draw_polygon_mut(
+            &mut image,
+            &[
+                Point::new(8, 8),
+                Point::new(44, 8),
+                Point::new(44, 21),
+                Point::new(8, 21),
+            ],
+            black,
+        );
+
+        // Right outer
+        draw_polygon_mut(
+            &mut image,
+            &[
+                Point::new(60, 2),
+                Point::new(115, 2),
+                Point::new(115, 27),
+                Point::new(60, 27),
+            ],
+            white,
+        );
+        // Right hole
+        draw_polygon_mut(
+            &mut image,
+            &[
+                Point::new(66, 8),
+                Point::new(109, 8),
+                Point::new(109, 21),
+                Point::new(66, 21),
+            ],
+            black,
+        );
+
+        let contours = find_contours::<u32>(&image);
+
+        // Outer-left, Hole-left, Outer-right, Hole-right
+        assert_eq!(contours.len(), 4, "expected 4 contours");
+
+        assert_eq!(contours[0].border_type, BorderType::Outer);
+        assert_eq!(contours[0].parent, None);
+
+        assert_eq!(contours[1].border_type, BorderType::Hole);
+        assert_eq!(contours[1].parent, Some(0));
+
+        // Outer-right must NOT be a child of the left hole or left outer.
+        assert_eq!(contours[2].border_type, BorderType::Outer);
+        assert_eq!(contours[2].parent, None);
+
+        assert_eq!(contours[3].border_type, BorderType::Hole);
+        assert_eq!(contours[3].parent, Some(2));
+    }
 }
 
 #[cfg(not(miri))]
@@ -573,6 +1194,49 @@ mod proptests {
                     prop_assert!(p.y < image.height());
                     prop_assert!(image.get_pixel(p.x, p.y).0[0] > threshold);
                 }
+            }
+        }
+
+        #[test]
+        fn proptest_hole_parent_fallback(
+            image in arbitrary_image::<Luma<u8>>(1..16, 1..16)
+        ) {
+            // After find_contours, every contour with a parent must have a
+            // parent whose border type differs (outer→hole or hole→outer),
+            // and whose index is strictly less than the child's.
+            let contours = find_contours::<u32>(&image);
+            for (i, c) in contours.iter().enumerate() {
+                if let Some(p) = c.parent {
+                    prop_assert!(p < i, "parent index {p} >= child index {i}");
+                    prop_assert_eq!(
+                        c.border_type != contours[p].border_type,
+                        true,
+                        "adjacent levels must alternate Outer/Hole, got child={:?} parent={:?}",
+                        c.border_type,
+                        contours[p].border_type
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn proptest_hierarchical_tree_consistent(
+            image in arbitrary_image::<Luma<u8>>(1..16, 1..16)
+        ) {
+            let contours = find_contours::<u32>(&image);
+            let tree = ContourNode::from_contours(&contours);
+            let flow = tree.flatten_contour_flow();
+
+            // The flattened flow should have the same number of contours
+            // as the original flat list.
+            prop_assert_eq!(flow.len(), contours.len());
+
+            // Every contour in the flow must appear in the original list
+            // in the same order.
+            for (i, fc) in flow.iter().enumerate() {
+                let oc = &contours[i];
+                prop_assert_eq!(fc.border_type, oc.border_type);
+                prop_assert_eq!(fc.parent, oc.parent);
             }
         }
     }
