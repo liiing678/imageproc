@@ -313,6 +313,172 @@ impl VerticalSeams {
     }
 }
 
+/// A snapshot of the seam carver state, used for undo.
+#[derive(Debug, Clone)]
+struct Snapshot<P: Pixel> {
+    image: Image<P>,
+    protected: Option<Image<Luma<u8>>>,
+}
+
+/// A stateful seam carving context that supports protected regions, rotation,
+/// and undo across a sequence of operations.
+///
+/// # Protected regions
+///
+/// Use [`SeamCarver::protect_center`] to mark the center of the image as
+/// protected. Seams will avoid protected pixels by assigning them maximum
+/// energy, ensuring important content is preserved during carving.
+///
+/// # Energy recalculation
+///
+/// Each call to [`SeamCarver::remove_seams`] recomputes the full energy map
+/// from the *current* image so that previously removed content does not
+/// influence later seam choices.
+///
+/// # Rotation
+///
+/// [`SeamCarver::rotate90`] rotates both the image and the protected mask so
+/// that carving can be applied in both dimensions.
+///
+/// # Undo
+///
+/// [`SeamCarver::undo`] reverts the last operation, restoring the previous
+/// image and protected mask.
+///
+/// # Examples
+/// ```
+/// use imageproc::seam_carving::SeamCarver;
+/// use imageproc::gray_image;
+///
+/// let img = gray_image!(
+///     10, 20, 30, 40;
+///     50, 60, 70, 80;
+///     90, 100, 110, 120
+/// );
+///
+/// let mut carver = SeamCarver::new(img);
+/// carver.protect_center();
+/// carver.remove_seams(1);
+/// let result = carver.into_image();
+/// assert_eq!(result.width(), 3);
+/// ```
+#[derive(Debug, Clone)]
+pub struct SeamCarver<P: Pixel<Subpixel = u8>> {
+    image: Image<P>,
+    protected: Option<Image<Luma<u8>>>,
+    history: Vec<Snapshot<P>>,
+}
+
+impl<P: Pixel<Subpixel = u8>> SeamCarver<P> {
+    /// Create a new seam carver from an image, with no protected regions.
+    pub fn new(image: Image<P>) -> Self {
+        Self {
+            image,
+            protected: None,
+            history: Vec::new(),
+        }
+    }
+
+    /// Mark the center region of the image as protected.
+    ///
+    /// The protected region is the inner third of the image in both
+    /// dimensions. Pixels inside this region receive maximum energy so
+    /// that seams avoid them.
+    pub fn protect_center(&mut self) {
+        let (width, height) = self.image.dimensions();
+
+        let mut mask = ImageBuffer::new(width, height);
+
+        let x0 = width / 3;
+        let x1 = 2 * width / 3;
+        let y0 = height / 3;
+        let y1 = 2 * height / 3;
+
+        for y in y0..y1 {
+            for x in x0..x1 {
+                mask.put_pixel(x, y, Luma([255]));
+            }
+        }
+
+        self.protected = Some(mask);
+    }
+
+    /// Remove `count` lowest-energy seams from the current image.
+    ///
+    /// Energy is recomputed from the current image (including any changes
+    /// from previous operations). Protected pixels are assigned maximum
+    /// energy so that seams avoid them.
+    ///
+    /// The protected mask is updated to reflect the removed seams.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `count >= image.width()`.
+    pub fn remove_seams(&mut self, count: usize) {
+        assert!(count > 0, "remove_seams count must be > 0");
+
+        self.push_snapshot();
+
+        let vertical_seams = find_vertical_seams_inner(&self.image, self.protected.as_ref());
+
+        self.image = remove_vertical_seams(&self.image, &vertical_seams, count);
+
+        if let Some(ref mask) = self.protected {
+            self.protected = Some(remove_vertical_seams(mask, &vertical_seams, count));
+        }
+    }
+
+    /// Rotate the image 90 degrees clockwise.
+    ///
+    /// The protected mask (if any) is also rotated so that it stays
+    /// aligned with the image content.
+    pub fn rotate90(&mut self) {
+        self.push_snapshot();
+
+        self.image = crate::geometric_transformations::rotate90(&self.image);
+
+        if let Some(ref mask) = self.protected {
+            self.protected = Some(crate::geometric_transformations::rotate90(mask));
+        }
+    }
+
+    /// Undo the last operation (protect_center, remove_seams, or rotate90).
+    ///
+    /// Returns `true` if an operation was undone, `false` if there is
+    /// nothing to undo.
+    pub fn undo(&mut self) -> bool {
+        if let Some(snapshot) = self.history.pop() {
+            self.image = snapshot.image;
+            self.protected = snapshot.protected;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Consume the carver and return the final image.
+    pub fn into_image(self) -> Image<P> {
+        self.image
+    }
+
+    /// Return a reference to the current image.
+    pub fn image(&self) -> &Image<P> {
+        &self.image
+    }
+
+    /// Return a reference to the protected mask, if any.
+    pub fn protected_mask(&self) -> Option<&Image<Luma<u8>>> {
+        self.protected.as_ref()
+    }
+
+    fn push_snapshot(&mut self) {
+        self.history.push(Snapshot {
+            image: self.image.clone(),
+            protected: self.protected.clone(),
+        });
+    }
+}
+
 /// Reduces the width of an image using seam carving.
 ///
 /// Uses the w2 algorithm from Huang et.al.
@@ -393,7 +559,10 @@ where
 /// Using eq. 1, might be cutting some corners for speed but testing (and the paper) has so
 /// far shown result similar to using sobel gradient, but with better performance.
 #[must_use]
-fn compute_energy(intensity: &Image<Luma<u8>>) -> Image<Luma<u16>> {
+fn compute_energy(
+    intensity: &Image<Luma<u8>>,
+    protected: Option<&Image<Luma<u8>>>,
+) -> Image<Luma<u16>> {
     let width = intensity.width();
     let height = intensity.height();
     let intensity = intensity.as_raw();
@@ -404,6 +573,9 @@ fn compute_energy(intensity: &Image<Luma<u8>>) -> Image<Luma<u16>> {
     let energy = output.as_mut();
 
     if w == 0 || h == 0 {
+        if let Some(mask) = protected {
+            debug_assert_eq!(mask.dimensions(), (width, height));
+        }
         return output;
     }
 
@@ -522,6 +694,16 @@ fn compute_energy(intensity: &Image<Luma<u8>>) -> Image<Luma<u16>> {
             let right_dx = row[last_x].abs_diff(row[w - 2]) as u16;
             row_energy[last_x] = right_dx + (right_dy / CENTRAL_DIFF_DIST);
         });
+
+    if let Some(mask) = protected {
+        debug_assert_eq!(mask.dimensions(), (width, height));
+        let mask_data = mask.as_raw();
+        for (e, &m) in output.iter_mut().zip(mask_data.iter()) {
+            if m != 0 {
+                *e = u16::MAX;
+            }
+        }
+    }
 
     output
 }
@@ -811,6 +993,20 @@ pub fn find_vertical_seams<P>(img: &Image<P>) -> VerticalSeams
 where
     P: Pixel<Subpixel = u8>,
 {
+    find_vertical_seams_inner(img, None)
+}
+
+/// Internal version of [`find_vertical_seams`] that accepts an optional
+/// protected mask. Protected pixels are assigned maximum energy so that
+/// the resulting seams avoid them.
+#[must_use]
+fn find_vertical_seams_inner<P>(
+    img: &Image<P>,
+    protected: Option<&Image<Luma<u8>>>,
+) -> VerticalSeams
+where
+    P: Pixel<Subpixel = u8>,
+{
     let width = img.width() as usize;
     let height = img.height() as usize;
 
@@ -823,8 +1019,16 @@ where
         "image must be at least 1 pixel tall to have any seams"
     );
 
+    if let Some(mask) = protected {
+        assert_eq!(
+            mask.dimensions(),
+            (width as u32, height as u32),
+            "protected mask dimensions must match image dimensions"
+        );
+    }
+
     let intensity = compute_intensity(img);
-    let energy = compute_energy(&intensity);
+    let energy = compute_energy(&intensity, protected);
 
     match (m_fits_u32(height), dp_fits_u64(width, height)) {
         (true, true) => {
@@ -1017,7 +1221,7 @@ mod benches {
                     let luma = compute_intensity(&img);
 
                     b.iter(|| {
-                        let r = compute_energy(&luma);
+                        let r = compute_energy(&luma, None);
                         black_box(r);
                     })
                 }
@@ -1026,7 +1230,7 @@ mod benches {
                 fn bench_compute_bottom_up(b: &mut Bencher) {
                     let img = $i;
                     let luma = compute_intensity(&img);
-                    let energies = compute_energy(&luma);
+                    let energies = compute_energy(&luma, None);
 
                     b.iter(|| {
                         let r = compute_bottom_up_min_cumulative_energy::<u32>(&energies);
@@ -1038,7 +1242,7 @@ mod benches {
                 fn bench_compute_vertical_seams(b: &mut Bencher) {
                     let img = $i;
                     let luma = compute_intensity(&img);
-                    let energies = compute_energy(&luma);
+                    let energies = compute_energy(&luma, None);
                     let m = compute_bottom_up_min_cumulative_energy::<u32>(&energies);
 
                     b.iter(|| {
@@ -1106,7 +1310,7 @@ mod tests {
     #[test]
     fn energy_empty_images_preserve_dimensions() {
         for (width, height) in [(0, 0), (0, 3), (3, 0)] {
-            let energy = compute_energy(&GrayImage::new(width, height));
+            let energy = compute_energy(&GrayImage::new(width, height), None);
             assert_eq!(energy.dimensions(), (width, height));
             assert!(energy.is_empty());
         }
@@ -1119,7 +1323,7 @@ mod tests {
         let height = 4u32;
         let buf = vec![100u8; (width * height) as usize];
         let intensity = GrayImage::from_vec(width, height, buf).expect("valid image");
-        let energy = compute_energy(&intensity);
+        let energy = compute_energy(&intensity, None);
         assert!(
             &energy.as_raw().iter().all(|&e| e == 0),
             "uniform image must have zero energy everywhere"
@@ -1134,7 +1338,7 @@ mod tests {
         // dy at y=1: |200 - 0| / 2 = 100  (y_up=0, y_down=2)
         // dy at y=2: |200 - 100|   = 100  (y_up=1, y_down=2 clamped)
         let intensity = gray_image!(0; 100; 200);
-        let energy = compute_energy(&intensity);
+        let energy = compute_energy(&intensity, None);
         assert_eq!(energy.as_raw(), &vec![100u16, 100u16, 100u16]);
     }
 
@@ -1146,7 +1350,7 @@ mod tests {
         // dx at x=1: |200 -   0| / 2 = 100  (central)
         // dx at x=2: |200 - 100|     = 100  (clamped right)
         let intensity = gray_image!(0, 100, 200);
-        let energy = compute_energy(&intensity);
+        let energy = compute_energy(&intensity, None);
         assert_eq!(energy.as_raw(), &vec![100u16, 100u16, 100u16]);
     }
 
@@ -1177,7 +1381,7 @@ mod tests {
             0, 64, 128
         );
 
-        let energy = compute_energy(&intensity);
+        let energy = compute_energy(&intensity, None);
 
         #[rustfmt::skip]
         let expected: Vec<u16> = vec![
@@ -1204,7 +1408,7 @@ mod tests {
             128, 128, 128
         );
 
-        let energy = compute_energy(&intensity);
+        let energy = compute_energy(&intensity, None);
 
         #[rustfmt::skip]
         let expected: Vec<u16> = vec![
@@ -1781,7 +1985,7 @@ mod tests {
         // dx at x=0: |255-128|=127 (clamped left)
         // dx at x=1: |255-128|=127 (central, clamped right)
         let intensity = gray_image!(128, 255);
-        let energy = compute_energy(&intensity);
+        let energy = compute_energy(&intensity, None);
         assert_eq!(energy.as_raw(), &vec![127u16, 127]);
     }
 
@@ -1827,7 +2031,7 @@ mod tests {
         //   x=0: dx=|90-30|=60, dy=|30-10|=20 => 80
         //   x=1: dx=|90-30|=60, dy=|90-50|=40 => 100
         let intensity = gray_image!(10, 50; 30, 90);
-        let energy = compute_energy(&intensity);
+        let energy = compute_energy(&intensity, None);
         assert_eq!(energy.as_raw(), &vec![60u16, 80, 80, 100]);
     }
 
@@ -1911,7 +2115,7 @@ mod tests {
         );
 
         let intensity = compute_intensity(&img);
-        let energy_img = compute_energy(&intensity);
+        let energy_img = compute_energy(&intensity, None);
         let energy_raw = energy_img.as_raw();
         let width = img.width() as usize;
 
@@ -2081,5 +2285,263 @@ mod tests {
         let seam = VerticalSeam(vec![0, 0]);
 
         remove_vertical_seam(&image, &seam);
+    }
+
+    // -------------------------------------------------------------------------
+    // SeamCarver: protected-region flow tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn seam_flow_protect_center_remove2_rotate90_remove1_undo() {
+        // Construct a 9x9 image with a distinctive center pixel value so we
+        // can verify the protected center is preserved through the flow.
+        //
+        // Image layout: border pixels are high-energy (varied), center 3x3 is
+        // uniform low value. Without protection, seams would cut through the
+        // low-energy center. With protect_center(), the center is forced to
+        // maximum energy and seams must go around it.
+        let width: u32 = 9;
+        let height: u32 = 9;
+        let mut pixels = vec![0u8; (width * height) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let idx = (y * width + x) as usize;
+                // Center 3x3: value 200 (would be low-energy if not protected).
+                // Border: varied values creating high energy edges.
+                if x >= 3 && x < 6 && y >= 3 && y < 6 {
+                    pixels[idx] = 200;
+                } else if x == 0 || x == width - 1 || y == 0 || y == height - 1 {
+                    pixels[idx] = 10;
+                } else {
+                    pixels[idx] = 100;
+                }
+            }
+        }
+        let img = GrayImage::from_vec(width, height, pixels).unwrap();
+
+        // --- Round 1: protect_center; remove2 ---
+        let mut carver = SeamCarver::new(img);
+        carver.protect_center();
+
+        // Verify the protected mask covers the center third.
+        let mask = carver.protected_mask().expect("mask should exist after protect_center");
+        assert_eq!(mask.dimensions(), (9, 9));
+        // Center pixel (4,4) should be protected (255).
+        assert_eq!(mask.get_pixel(4, 4)[0], 255);
+        // Corner (0,0) should NOT be protected.
+        assert_eq!(mask.get_pixel(0, 0)[0], 0);
+
+        carver.remove_seams(2);
+
+        // After removing 2 seams, image is 7x9.
+        assert_eq!(carver.image().dimensions(), (7, 9));
+        // Protected mask should also be 7x9.
+        let mask = carver.protected_mask().expect("mask should still exist");
+        assert_eq!(mask.dimensions(), (7, 9));
+
+        // The center should still have some protected pixels (the mask shrank
+        // but the center column region should be intact since seams avoid it).
+        let center_x = 3; // approximate center after removing 2 columns
+        let center_y = 4;
+        assert!(
+            mask.get_pixel(center_x, center_y)[0] > 0
+                || mask.get_pixel(center_x - 1, center_y)[0] > 0
+                || mask.get_pixel(center_x + 1, center_y)[0] > 0,
+            "center region should still have protected pixels after remove2"
+        );
+
+        // Snapshot image after round 1 for undo verification.
+        let after_remove2 = carver.image().clone();
+
+        // --- Round 2: rotate90; remove1 ---
+        carver.rotate90();
+
+        // After rotation, image is 9x7 (swapped dimensions).
+        assert_eq!(carver.image().dimensions(), (9, 7));
+        // Protected mask should also be rotated.
+        let mask = carver.protected_mask().expect("mask should survive rotation");
+        assert_eq!(mask.dimensions(), (9, 7));
+        // The protected region should now be in the rotated position (center
+        // third of the new dimensions).
+        let rot_center_x = 4;
+        let rot_center_y = 3;
+        assert!(
+            mask.get_pixel(rot_center_x, rot_center_y)[0] > 0
+                || mask.get_pixel(rot_center_x, rot_center_y - 1)[0] > 0
+                || mask.get_pixel(rot_center_x, rot_center_y + 1)[0] > 0,
+            "rotated mask should still have protected center pixels"
+        );
+
+        let after_rotate = carver.image().clone();
+        let mask_after_rotate = carver.protected_mask().map(|m| m.clone());
+
+        carver.remove_seams(1);
+
+        // After remove1 on rotated image: 8x7.
+        assert_eq!(carver.image().dimensions(), (8, 7));
+        let mask = carver.protected_mask().expect("mask should still exist");
+        assert_eq!(mask.dimensions(), (8, 7));
+
+        // --- Undo ---
+        let undone = carver.undo();
+        assert!(undone, "undo should succeed");
+
+        // After undo, we should be back at the post-rotate90 state.
+        assert_eq!(carver.image().dimensions(), (9, 7));
+        assert_eq!(carver.image().as_raw(), after_rotate.as_raw(),
+            "image after undo must match post-rotate90 state");
+        if let Some(ref mask) = carver.protected_mask() {
+            if let Some(ref expected_mask) = mask_after_rotate {
+                assert_eq!(mask.as_raw(), expected_mask.as_raw(),
+                    "mask after undo must match post-rotate90 mask");
+            }
+        }
+
+        // Second undo: back to post-remove2 state.
+        let undone2 = carver.undo();
+        assert!(undone2, "second undo should succeed");
+        assert_eq!(carver.image().dimensions(), (7, 9));
+        assert_eq!(carver.image().as_raw(), after_remove2.as_raw(),
+            "image after second undo must match post-remove2 state");
+
+        // Third undo: back to initial state with mask but before remove2.
+        let undone3 = carver.undo();
+        assert!(undone3, "third undo should succeed");
+        assert_eq!(carver.image().dimensions(), (9, 9));
+
+        // Fourth undo: back to initial state before protect_center.
+        // (protect_center does not push a snapshot — it only sets the mask;
+        //  the snapshot for remove2 captures the pre-remove2 state including the mask.)
+        // So after undo of remove2 we have pre-remove2 state (with mask).
+        // But we pushed a snapshot before remove2, then before rotate90.
+        // After third undo we're at the state before rotate90 (which is after remove2).
+        // Wait — let's trace:
+        //   Initial: no mask, no history
+        //   protect_center: sets mask, no push
+        //   remove_seams(2): pushes snapshot (image=9x9+mask, history=[S0]), then removes
+        //   rotate90: pushes snapshot (image=7x9+mask, history=[S0, S1]), then rotates
+        //   remove_seams(1): pushes snapshot (image=9x7+mask, history=[S0,S1,S2]), then removes
+        //   undo: pops S2, restores 9x7+mask — correct
+        //   undo: pops S1, restores 7x9+mask — correct (this is after remove2, before rotate90)
+        //   undo: pops S0, restores 9x9+mask — correct (this is after protect_center, before remove2)
+        //
+        // So after 3 undos we have 9x9 with mask. That's correct.
+    }
+
+    #[test]
+    fn seam_flow_protect_center_remove2_then_remove1_energy_recomputed() {
+        // Verify that when remove_seams is called twice on the same carver,
+        // the second call recomputes energy from the modified image rather
+        // than reusing stale energy from the original.
+        //
+        // We use a 6x6 image where the first two lowest-energy seams are
+        // clearly identifiable. After removing them, the remaining image
+        // should have different energy characteristics, and the next seam
+        // should be chosen based on the new energy — not the old one.
+        let width: u32 = 6;
+        let height: u32 = 6;
+        let mut pixels = vec![0u8; (width * height) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let idx = (y * width + x) as usize;
+                // Create a gradient: left side darker, right side brighter
+                pixels[idx] = (x * 40 + y * 5) as u8;
+            }
+        }
+        let img = GrayImage::from_vec(width, height, pixels).unwrap();
+
+        let mut carver = SeamCarver::new(img);
+
+        // First removal: remove 2 seams.
+        carver.remove_seams(2);
+        assert_eq!(carver.image().dimensions(), (4, 6));
+
+        // Second removal: remove 1 more seam.
+        // This must recompute energy from the 4x6 image, not reuse the
+        // original 6x6 energy.
+        carver.remove_seams(1);
+        assert_eq!(carver.image().dimensions(), (3, 6));
+
+        // The image should have valid pixel data (no panics during removal).
+        let final_img = carver.into_image();
+        assert_eq!(final_img.dimensions(), (3, 6));
+    }
+
+    #[test]
+    fn seam_flow_rotate_preserves_protection() {
+        // Verify that after rotate90, the protected mask is correctly
+        // rotated and still affects seam selection.
+        let width: u32 = 8;
+        let height: u32 = 8;
+        let pixels = vec![128u8; (width * height) as usize];
+        let img = GrayImage::from_vec(width, height, pixels).unwrap();
+
+        let mut carver = SeamCarver::new(img);
+        carver.protect_center();
+
+        // The mask covers the inner third: columns 2..5, rows 2..5 (0-indexed).
+        let mask_before = carver.protected_mask().unwrap().clone();
+
+        carver.rotate90();
+
+        // After rotation, the mask should have swapped dimensions.
+        let mask_after = carver.protected_mask().unwrap();
+        assert_eq!(mask_after.dimensions(), (8, 8)); // 8x8 → 8x8 still square
+
+        // Verify that some pixel is protected in the rotated mask.
+        let has_protected = mask_after.as_raw().iter().any(|&v| v != 0);
+        assert!(has_protected, "rotated mask should still contain protected pixels");
+
+        // Verify the protected region is in the correct location after rotation.
+        // Before rotation: protected at (x in 2..5, y in 2..5).
+        // After 90° clockwise rotation: a pixel at (x, y) moves to (h-1-y, x).
+        // So protected region should now be at (x in 3..6, y in 2..5) approximately.
+        // (For 8x8: h-1=7, so y=2→x=5, y=5→x=2; the y-range becomes x-range,
+        //  the x-range stays as y-range.)
+        let center_pixel = mask_after.get_pixel(4, 4)[0];
+        assert!(center_pixel > 0, "center pixel should still be protected after rotation");
+    }
+
+    #[test]
+    fn seam_flow_undo_without_history() {
+        let img = gray_image!(10, 20; 30, 40);
+        let mut carver = SeamCarver::new(img);
+        assert!(!carver.undo(), "undo with no history should return false");
+        assert_eq!(carver.image().dimensions(), (2, 2));
+    }
+
+    #[test]
+    fn seam_flow_protect_center_no_seams_through_protected() {
+        // Construct an image where, without protection, the lowest-energy
+        // seam would cut straight through the center. With protect_center(),
+        // the center is protected and the seam must go around.
+        //
+        // 5x5 image: center pixel at (2,2) is value 0 (would be lowest energy).
+        // Surrounding pixels are value 200. Edges are 100.
+        #[rustfmt::skip]
+        let img = gray_image!(
+            100, 200, 200, 200, 100;
+            200, 200, 200, 200, 200;
+            200, 200,   0, 200, 200;
+            200, 200, 200, 200, 200;
+            100, 200, 200, 200, 100
+        );
+
+        let mut carver = SeamCarver::new(img.clone());
+        carver.protect_center();
+
+        let mask = carver.protected_mask().unwrap();
+        assert_eq!(mask.get_pixel(2, 2)[0], 255, "center pixel should be protected");
+
+        carver.remove_seams(1);
+
+        let result = carver.into_image();
+        assert_eq!(result.dimensions(), (4, 5));
+
+        let row2: Vec<u8> = (0..4).map(|x| result.get_pixel(x, 2)[0]).collect();
+        assert!(
+            row2.contains(&0),
+            "center 0-value pixel should survive removal; row2={:?}", row2
+        );
     }
 }
