@@ -883,7 +883,7 @@ where
         let p3 = px3.channels()[i].into();
         #[rustfmt::skip]
         let pval = p1 + 0.5 * x * (p2 - p0 + x * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + x * (3.0 * (p1 - p2) + p3 - p0)));
-        outp.channels_mut()[i] = <P as Pixel>::Subpixel::clamp(pval);
+        outp.channels_mut()[i] = <P as Pixel>::Subpixel::clamp(pval + 0.5);
     }
 
     outp
@@ -894,9 +894,11 @@ where
     P: Pixel,
     <P as Pixel>::Subpixel: Into<f32> + Clamp<f32>,
 {
-    let left = x.floor() as i64 - 1;
+    // Same epsilon guard as interpolate_bilinear (see comment there).
+    const EPS: f32 = 1e-5;
+    let left = (x + EPS).floor() as i64 - 1;
     // let right = left + 4;
-    let top = y.floor() as i64 - 1;
+    let top = (y + EPS).floor() as i64 - 1;
     let bottom = top + 4;
 
     let x_weight = x - (left as f32 + 1f32);
@@ -940,15 +942,15 @@ where
     P::Subpixel: Into<f32> + Clamp<f32>,
 {
     let top = top_left.map2(top_right, |u, v| {
-        P::Subpixel::clamp((1f32 - right_weight) * u.into() + right_weight * v.into())
+        P::Subpixel::clamp((1f32 - right_weight) * u.into() + right_weight * v.into() + 0.5)
     });
 
     let bottom = bottom_left.map2(bottom_right, |u, v| {
-        P::Subpixel::clamp((1f32 - right_weight) * u.into() + right_weight * v.into())
+        P::Subpixel::clamp((1f32 - right_weight) * u.into() + right_weight * v.into() + 0.5)
     });
 
     top.map2(&bottom, |u, v| {
-        P::Subpixel::clamp((1f32 - bottom_weight) * u.into() + bottom_weight * v.into())
+        P::Subpixel::clamp((1f32 - bottom_weight) * u.into() + bottom_weight * v.into() + 0.5)
     })
 }
 
@@ -957,9 +959,15 @@ where
     P: Pixel,
     <P as Pixel>::Subpixel: Into<f32> + Clamp<f32>,
 {
-    let left = x.floor() as i64;
+    // Add a tiny epsilon before flooring to counteract floating-point errors
+    // in the backward mapping (e.g. sin(pi/2) != 0 exactly in f32).
+    // Without this, floor(1.0 - eps) = 0 instead of 1, shifting the 2x2
+    // neighbourhood one pixel left/up and causing wrap-around artifacts
+    // with Border::Replicate.
+    const EPS: f32 = 1e-5;
+    let left = (x + EPS).floor() as i64;
     let right = left + 1;
-    let top = y.floor() as i64;
+    let top = (y + EPS).floor() as i64;
     let bottom = top + 1;
 
     let right_weight = x - left as f32;
@@ -1496,6 +1504,112 @@ mod tests {
         let p = Projection::from_control_points(from, to);
         p.unwrap();
     }
+
+    // Regression: rotation with bilinear + replicate border
+    // Floating-point errors in the rotation matrix caused floor()
+    // to round down at integer boundaries, shifting the 2x2
+    // interpolation neighbourhood by one pixel.  This made the
+    // right edge colour "wrap around" to the left when rotating
+    // a small image by exactly 90 degrees.
+    #[test]
+    fn regression_rotate90_bilinear_replicate_no_wrapping() {
+        // 4x3 image with distinct edges.
+        // Rotation about origin – backward mapping is (x, y) -> (y, -x).
+        let image = gray_image!(
+            01, 02, 03, 04;
+            11, 12, 13, 14;
+            21, 22, 23, 24);
+
+        let projection = Projection::rotate(90f32.to_radians());
+
+        let warped = warp(
+            &image,
+            projection,
+            Interpolation::Bilinear,
+            Border::Replicate,
+        );
+
+        // output(0,0): src(0,0)   -> pixel(0,0) = 1
+        assert_eq!(warped.get_pixel(0, 0)[0], 1);
+        // output(0,1): src(1,0)   -> pixel(1,0) = 2
+        assert_eq!(warped.get_pixel(0, 1)[0], 2);
+        // output(0,2): src(2,0)   -> pixel(2,0) = 3
+        assert_eq!(warped.get_pixel(0, 2)[0], 3);
+
+        // output(3,1): src(1,-3) -> clamped to y=0, blends cols 1,2 -> 2
+        assert_eq!(warped.get_pixel(3, 1)[0], 2,
+            "pixel(3,1): right-edge colour must not wrap to left");
+        // output(3,2): src(2,-3) -> clamped to y=0, blends cols 2,3 -> 3
+        assert_eq!(warped.get_pixel(3, 2)[0], 3,
+            "pixel(3,2): right-edge colour must not wrap to left");
+    }
+
+
+    // Regression: warp (new buffer) and warp_into (reused buffer) must
+    // return pixel-identical results.
+    #[test]
+    fn regression_warp_into_matches_warp_rotate90() {
+        let image = gray_image!(
+            01, 02, 03, 04;
+            11, 12, 13, 14;
+            21, 22, 23, 24);
+
+        let projection = Projection::translate(2.0, 1.5)
+            * Projection::rotate(90f32.to_radians())
+            * Projection::translate(-2.0, -1.5);
+
+        let warped = warp(
+            &image,
+            projection,
+            Interpolation::Bilinear,
+            Border::Replicate,
+        );
+
+        // Pre-fill with a sentinel value so any unwritten pixels surface
+        let mut reused = Image::<Luma<u8>>::from_pixel(4, 3, Luma([255u8]));
+        warp_into(
+            &image,
+            projection,
+            Interpolation::Bilinear,
+            Border::Replicate,
+            &mut reused,
+        );
+
+        assert_pixels_eq!(warped, reused);
+    }
+
+    #[test]
+    fn regression_rotate90_bilinear_constant_zero_control() {
+        // Control test: same rotation with Constant(0) border should also
+        // not suffer from the floor() precision bug.
+        let image = gray_image!(
+            01, 02, 03, 04;
+            11, 12, 13, 14;
+            21, 22, 23, 24);
+
+        let projection = Projection::translate(2.0, 1.5)
+            * Projection::rotate(90f32.to_radians())
+            * Projection::translate(-2.0, -1.5);
+
+        let warped = warp(
+            &image,
+            projection,
+            Interpolation::Bilinear,
+            Border::Constant(Luma([0u8])),
+        );
+
+        let mut reused = Image::<Luma<u8>>::from_pixel(4, 3, Luma([255u8]));
+        warp_into(
+            &image,
+            projection,
+            Interpolation::Bilinear,
+            Border::Constant(Luma([0u8])),
+            &mut reused,
+        );
+
+        assert_pixels_eq!(warped, reused);
+    }
+
 }
 
 #[cfg(not(miri))]
