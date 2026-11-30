@@ -4,6 +4,7 @@
 /// [Calonder, et. al. (2010)]: https://www.cs.ubc.ca/~lowe/525/papers/calonder_eccv10.pdf
 use image::{GenericImageView, GrayImage, Luma};
 use rand_distr::{Distribution, Normal};
+use rand::{SeedableRng, rngs::StdRng};
 
 use crate::{corners::Corner, definitions::Image, integral_image::integral_image, point::Point};
 
@@ -230,6 +231,10 @@ pub(crate) fn brief_impl(
 /// If `override_test_pairs` is `None`, then `TestPair`s are generated according
 /// to an isotropic Gaussian.
 ///
+/// If `seed` is `Some`, the test pair generation is deterministic. If `seed` is
+/// `None`, an OS-seeded generator is used, so each call produces different test
+/// pairs unless `override_test_pairs` is provided.
+///
 /// [Calonder, et. al. (2010)] used Gaussian smoothing to decrease the effects of noise in the
 /// patches. This is slow, even with a box filter approximation. For maximum
 /// performance, the average intensities of sub-patches of radius 5 around the
@@ -246,6 +251,7 @@ pub fn brief(
     keypoints: &[Point<u32>],
     length: usize,
     override_test_pairs: Option<&Vec<TestPair>>,
+    seed: Option<u64>,
 ) -> Result<(Vec<BriefDescriptor>, Vec<TestPair>), String> {
     // if we have test pairs already, use them; otherwise, generate some
     let test_pairs = if let Some(t) = override_test_pairs {
@@ -253,7 +259,11 @@ pub fn brief(
     } else {
         // generate a set of test pairs within a 31x31 grid with a Gaussian bias (sigma = 6.6)
         let test_pair_distribution = Normal::new(BRIEF_PATCH_RADIUS as f32 + 1.0, 6.6).unwrap();
-        let mut rng = rand::rng();
+        let mut rng = if let Some(s) = seed {
+            StdRng::seed_from_u64(s)
+        } else {
+            rand::rng()
+        };
         let mut test_pairs: Vec<TestPair> = Vec::with_capacity(length);
         while test_pairs.len() < length {
             let (x0, y0, x1, y1) = (
@@ -408,7 +418,7 @@ mod tests {
         }
 
         // Public, safe entry point — must reject the out-of-range test pairs.
-        let result = brief(&img, &keypoints, 128, Some(&pairs));
+        let result = brief(&img, &keypoints, 128, Some(&pairs), None);
         assert!(result.is_err());
     }
 
@@ -556,7 +566,7 @@ mod tests {
         let image = GrayImage::new(40, 40);
         let keypoints = [Point::new(20, 20)];
         for length in [1, 64, 129, 255] {
-            let result = brief(&image, &keypoints, length, Some(&neutral_pairs(length)));
+            let result = brief(&image, &keypoints, length, Some(&neutral_pairs(length)), None);
             assert!(result.err().unwrap().contains("multiple of 128"));
         }
     }
@@ -566,7 +576,7 @@ mod tests {
         let image = GrayImage::new(40, 40);
         let keypoints = [Point::new(20, 20)];
         for n in [0, 127, 129, 256] {
-            let result = brief(&image, &keypoints, 128, Some(&neutral_pairs(n)));
+            let result = brief(&image, &keypoints, 128, Some(&neutral_pairs(n)), None);
             assert!(result.err().unwrap().contains("number of test pairs"));
         }
     }
@@ -584,13 +594,13 @@ mod tests {
         ] {
             let mut pairs = neutral_pairs(128);
             pairs[42] = bad;
-            let err = brief(&image, &keypoints, 128, Some(&pairs)).err().unwrap();
+            let err = brief(&image, &keypoints, 128, Some(&pairs), None).err().unwrap();
             assert!(err.contains("Test pair 42"), "{err}");
         }
         // the largest in-patch coordinate is accepted
         let mut pairs = neutral_pairs(128);
         pairs[0] = pair(d - 1, d - 1, d - 1, d - 1);
-        assert!(brief(&image, &keypoints, 128, Some(&pairs)).is_ok());
+        assert!(brief(&image, &keypoints, 128, Some(&pairs), None).is_ok());
     }
 
     #[test]
@@ -598,11 +608,11 @@ mod tests {
         let pairs = neutral_pairs(128);
         // keypoints need 16 px to every edge, so a 32x32 image admits none
         let image = GrayImage::new(32, 32);
-        assert!(brief(&image, &[Point::new(16, 16)], 128, Some(&pairs)).is_err());
+        assert!(brief(&image, &[Point::new(16, 16)], 128, Some(&pairs), None).is_err());
 
         // 33x33 is the smallest image that admits a keypoint, at (16, 16)
         let image = GrayImage::new(33, 33);
-        assert!(brief(&image, &[Point::new(16, 16)], 128, Some(&pairs)).is_ok());
+        assert!(brief(&image, &[Point::new(16, 16)], 128, Some(&pairs), None).is_ok());
 
         for kp in [
             Point::new(15, 16),
@@ -614,14 +624,14 @@ mod tests {
             Point::new(u32::MAX, 16),
             Point::new(16, u32::MAX),
         ] {
-            let err = brief(&image, &[kp], 128, Some(&pairs)).err().unwrap();
+            let err = brief(&image, &[kp], 128, Some(&pairs), None).err().unwrap();
             assert!(err.contains("image edge"), "{err}");
         }
 
         // a single bad keypoint fails the whole call
         let image = GrayImage::new(64, 64);
         let keypoints = [Point::new(30, 30), Point::new(5, 30)];
-        assert!(brief(&image, &keypoints, 128, Some(&pairs)).is_err());
+        assert!(brief(&image, &keypoints, 128, Some(&pairs), None).is_err());
     }
 
     #[test]
@@ -629,7 +639,7 @@ mod tests {
         let image = horizontal_gradient(64, 64);
         let keypoints = [Point::new(20, 20), Point::new(40, 30)];
         for length in [128, 256, 512] {
-            let (descriptors, pairs) = brief(&image, &keypoints, length, None).unwrap();
+            let (descriptors, pairs) = brief(&image, &keypoints, length, None, None).unwrap();
             assert_eq!(pairs.len(), length);
             for tp in &pairs {
                 for p in [tp.p0, tp.p1] {
@@ -643,7 +653,7 @@ mod tests {
             }
 
             // reusing the returned test pairs reproduces the descriptors
-            let (again, same_pairs) = brief(&image, &keypoints, length, Some(&pairs)).unwrap();
+            let (again, same_pairs) = brief(&image, &keypoints, length, Some(&pairs), None).unwrap();
             assert!(again == descriptors);
             assert_eq!(same_pairs, pairs);
         }
@@ -652,7 +662,7 @@ mod tests {
     #[test]
     fn test_brief_no_keypoints() {
         let image = GrayImage::new(40, 40);
-        let (descriptors, pairs) = brief(&image, &[], 128, None).unwrap();
+        let (descriptors, pairs) = brief(&image, &[], 128, None, None).unwrap();
         assert!(descriptors.is_empty());
         assert_eq!(pairs.len(), 128);
     }
@@ -661,7 +671,7 @@ mod tests {
     fn test_brief_uniform_image_has_no_set_bits() {
         let image = GrayImage::from_pixel(50, 50, Luma([128]));
         let keypoints = [Point::new(20, 20), Point::new(25, 30)];
-        let (descriptors, _) = brief(&image, &keypoints, 256, None).unwrap();
+        let (descriptors, _) = brief(&image, &keypoints, 256, None, None).unwrap();
         for d in descriptors {
             assert_eq!(d.bits, vec![0, 0]);
         }
@@ -675,12 +685,12 @@ mod tests {
         // p0 darker than p1 sets a bit
         let mut pairs = neutral_pairs(128);
         pairs[3] = pair(5, 15, 25, 15);
-        let (d, _) = brief(&image, &keypoints, 128, Some(&pairs)).unwrap();
+        let (d, _) = brief(&image, &keypoints, 128, Some(&pairs), None).unwrap();
         assert_eq!(d[0].bits[0].count_ones(), 1);
 
         // p0 brighter than p1 does not
         pairs[3] = pair(25, 15, 5, 15);
-        let (d, _) = brief(&image, &keypoints, 128, Some(&pairs)).unwrap();
+        let (d, _) = brief(&image, &keypoints, 128, Some(&pairs), None).unwrap();
         assert_eq!(d[0].bits[0], 0);
     }
 
@@ -693,7 +703,7 @@ mod tests {
         for i in 0..length {
             let mut pairs = neutral_pairs(length);
             pairs[i] = pair(5, 15, 25, 15);
-            let (d, _) = brief(&image, &keypoints, length, Some(&pairs)).unwrap();
+            let (d, _) = brief(&image, &keypoints, length, Some(&pairs), None).unwrap();
             let set_bits: Vec<u32> = (0..length as u32)
                 .filter(|&b| d[0].get_bit_subset(&[b]) == 1)
                 .collect();
@@ -721,7 +731,7 @@ mod tests {
             ] {
                 let mut pairs = neutral_pairs(128);
                 pairs[0] = p;
-                let (desc, _) = brief(&image, &keypoints, 128, Some(&pairs)).unwrap();
+                let (desc, _) = brief(&image, &keypoints, 128, Some(&pairs), None).unwrap();
                 assert_eq!(desc[0].bits, vec![0], "{p:?}");
             }
         }
@@ -736,9 +746,47 @@ mod tests {
         image::imageops::replace(&mut image, &pattern, 70, 10);
 
         let keypoints = [Point::new(20, 20), Point::new(90, 30)];
-        let (d, _) = brief(&image, &keypoints, 256, None).unwrap();
+        let (d, _) = brief(&image, &keypoints, 256, None, None).unwrap();
         assert_eq!(d[0].hamming_distance(&d[1]), 0);
         assert!(d[0].bits.iter().any(|&c| c != 0));
+    }
+
+    #[test]
+    fn test_brief_determinism_same_seed() {
+        let image = horizontal_gradient(64, 64);
+        let keypoints = [
+            Point::new(20, 20),
+            Point::new(40, 20),
+            Point::new(30, 40),
+        ];
+        let seed = 0xdead_beef_cafe_babe;
+
+        let (descriptors1, pairs1) =
+            brief(&image, &keypoints, 256, None, Some(seed)).unwrap();
+        let (descriptors2, pairs2) =
+            brief(&image, &keypoints, 256, None, Some(seed)).unwrap();
+
+        assert_eq!(pairs1, pairs2, "test pairs must be identical with same seed");
+        assert_eq!(descriptors1.len(), descriptors2.len());
+        for (d1, d2) in descriptors1.iter().zip(descriptors2.iter()) {
+            assert_eq!(d1.bits, d2.bits, "descriptors must be identical with same seed");
+            assert_eq!(d1.hamming_distance(d2), 0);
+        }
+    }
+
+    #[test]
+    fn test_brief_determinism_different_seed_different_pairs() {
+        let image = horizontal_gradient(64, 64);
+        let keypoints = [Point::new(20, 20)];
+        let seed_a = 0xaaaa_aaaa_aaaa_aaaa;
+        let seed_b = 0xbbbb_bbbb_bbbb_bbbb;
+
+        let (_, pairs_a) =
+            brief(&image, &keypoints, 256, None, Some(seed_a)).unwrap();
+        let (_, pairs_b) =
+            brief(&image, &keypoints, 256, None, Some(seed_b)).unwrap();
+
+        assert_ne!(pairs_a, pairs_b, "different seeds should produce different test pairs");
     }
 }
 
@@ -764,7 +812,7 @@ mod benches {
             })
             .collect::<Vec<Point<u32>>>();
         b.iter(|| {
-            black_box(brief(&image, &keypoints, 256, None)).unwrap();
+            black_box(brief(&image, &keypoints, 256, None, None)).unwrap();
         })
     }
 
@@ -781,9 +829,9 @@ mod benches {
                 )
             })
             .collect::<Vec<Point<u32>>>();
-        let (_, test_pairs) = brief(&image, &keypoints, 256, None).unwrap();
+        let (_, test_pairs) = brief(&image, &keypoints, 256, None, None).unwrap();
         b.iter(|| {
-            black_box(brief(&image, &keypoints, 256, Some(&test_pairs))).unwrap();
+            black_box(brief(&image, &keypoints, 256, Some(&test_pairs), None)).unwrap();
         })
     }
 }

@@ -260,8 +260,8 @@ mod benches {
                 )
             })
             .collect::<Vec<Point<u32>>>();
-        let (first_descriptors, test_pairs) = brief(&image, &keypoints, 256, None).unwrap();
-        let (second_descriptors, _) = brief(&image, &keypoints, 256, Some(&test_pairs)).unwrap();
+        let (first_descriptors, test_pairs) = brief(&image, &keypoints, 256, None, None).unwrap();
+        let (second_descriptors, _) = brief(&image, &keypoints, 256, Some(&test_pairs), None).unwrap();
         b.iter(|| {
             black_box(match_binary_descriptors(
                 &first_descriptors,

@@ -220,7 +220,13 @@ pub fn oriented_fast(
     }
 
     // Sort descending by Harris corner measure.
-    corners.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
+    corners.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap()
+            .then_with(|| a.y.cmp(&b.y))
+            .then_with(|| a.x.cmp(&b.x))
+    });
 
     // Keep the top corners and discard the rest.
     let top_corners = if corners.len() < target_num_corners {
@@ -699,6 +705,31 @@ mod tests {
 
         let score = fast_corner_score(&image, 9, 3, 3, Fast::Nine);
         assert_eq!(score, 9);
+    }
+
+    #[test]
+    fn test_oriented_fast_determinism_fixed_seed() {
+        let image = gray_image!(
+            00, 00, 10, 10, 10, 00, 00;
+            00, 10, 00, 00, 00, 10, 00;
+            10, 00, 00, 00, 00, 00, 10;
+            10, 00, 00, 00, 00, 00, 10;
+            00, 00, 00, 00, 00, 00, 10;
+            00, 00, 00, 00, 00, 10, 00;
+            00, 00, 00, 10, 10, 00, 00;
+        );
+
+        let seed = 0x1234_5678_9abc_def0;
+        let threshold = Some(0u8);
+
+        let result1 = oriented_fast(&image, threshold, 1, 0, Some(seed));
+        let result2 = oriented_fast(&image, threshold, 1, 0, Some(seed));
+
+        assert_eq!(result1.len(), result2.len());
+        for (c1, c2) in result1.iter().zip(result2.iter()) {
+            assert_eq!(c1.corner, c2.corner, "same corner position and score");
+            assert_eq!(c1.orientation, c2.orientation, "same orientation");
+        }
     }
 }
 

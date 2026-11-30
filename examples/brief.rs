@@ -69,9 +69,9 @@ fn main() -> ImageResult<()> {
         .collect::<Vec<Point<u32>>>();
     println!("Found {} corners in the second image", second_corners.len());
 
-    let (first_descriptors, test_pairs) = brief(&first_image, &first_corners, 256, None).unwrap();
+    let (first_descriptors, test_pairs) = brief(&first_image, &first_corners, 256, None, None).unwrap();
     let (second_descriptors, _test_pairs) =
-        brief(&second_image, &second_corners, 256, Some(&test_pairs)).unwrap();
+        brief(&second_image, &second_corners, 256, Some(&test_pairs), None).unwrap();
     println!("Computed descriptors");
 
     let matches = match_binary_descriptors(&first_descriptors, &second_descriptors, 24, Some(0xc0));
