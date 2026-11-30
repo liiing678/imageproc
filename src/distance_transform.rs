@@ -93,6 +93,206 @@ pub fn distance_transform(image: &GrayImage, norm: Norm) -> GrayImage {
     distance_transform_mut(&mut out, norm);
     out
 }
+/// Computes a combined L1 or LInf distance transform from multiple binary feature masks
+/// (channels), returning both the minimum distance at each pixel and the index of the channel
+/// that provided it.
+///
+/// Each element of `feature_masks` is a binary image whose non-zero pixels are treated as
+/// foreground features for that channel. The combined distance at each pixel is the smallest
+/// distance to any feature across all channels.
+///
+/// When two or more channels produce the same minimum distance at a pixel (a tie), the
+/// channel with the smallest index wins deterministically, so the result is independent of
+/// the order in which the channels are processed.
+///
+/// `norm` must be either `Norm::L1` or `Norm::LInf`; `Norm::L2` is not supported
+/// and will panic.
+///
+/// Returns `(distance_image, ownership)` where `ownership` is a `GrayImage` whose pixel
+/// values are channel indices (0-based). Pixels with no reachable feature receive the
+/// ownership value `255`.
+///
+/// # Panics
+///
+/// Panics if `feature_masks` is empty or if any mask has different dimensions from
+/// the first.
+///
+/// # Examples
+///
+/// ```
+/// # use image::GrayImage;
+/// # use imageproc::distance_transform::{distance_flow, Norm};
+/// let c0 = gray_image!(type: u8,
+///     255,   0,   0,   0
+/// );
+/// let c1 = gray_image!(type: u8,
+///       0, 255,   0,   0
+/// );
+///
+/// // Channel 0 feature at x=0, channel 1 feature at x=1.
+/// let (dist, own) = distance_flow(&[&c0, &c1], Norm::L1);
+///
+/// // Expected distances: [0, 0, 1, 2]
+/// assert_eq!(dist.get_pixel(0, 0)[0], 0);
+/// assert_eq!(dist.get_pixel(1, 0)[0], 0);
+/// assert_eq!(dist.get_pixel(2, 0)[0], 1);
+/// assert_eq!(dist.get_pixel(3, 0)[0], 2);
+///
+/// // Ownership: c0 wins at x=0, c1 wins at x=1,2,3
+/// assert_eq!(own.get_pixel(0, 0)[0], 0);
+/// assert_eq!(own.get_pixel(1, 0)[0], 1);
+/// assert_eq!(own.get_pixel(2, 0)[0], 1);
+/// assert_eq!(own.get_pixel(3, 0)[0], 1);
+/// # }
+/// ```
+pub fn distance_flow(
+    feature_masks: &[&GrayImage],
+    norm: Norm,
+) -> (GrayImage, GrayImage) {
+    assert!(
+        !feature_masks.is_empty(),
+        "feature_masks must contain at least one mask"
+    );
+    assert!(
+        matches!(norm, Norm::L1 | Norm::LInf),
+        "distance_flow only supports Norm::L1 and Norm::LInf"
+    );
+
+    let (width, height) = feature_masks[0].dimensions();
+    assert!(
+        feature_masks.iter().all(|m| m.dimensions() == (width, height)),
+        "all feature masks must have the same dimensions"
+    );
+
+    let num_pixels = (width as usize) * (height as usize);
+    let num_channels = feature_masks.len();
+
+    // Compute the distance transform for each channel independently.
+    let mut channel_dists: Vec<Vec<u8>> = Vec::with_capacity(num_channels);
+    for mask in feature_masks {
+        let mut dt = mask.clone();
+        distance_transform_impl(&mut dt, norm, DistanceFrom::Foreground);
+        channel_dists.push(dt.into_raw());
+    }
+
+    // Combine: for each pixel, find min distance and the lowest channel index
+    // that achieves it.
+    let mut dist_out = vec![0u8; num_pixels];
+    let mut own_out = vec![255u8; num_pixels];
+
+    for p in 0..num_pixels {
+        let mut best_dist: u8 = 255;
+        let mut best_ch: u8 = 255;
+        for ch in 0..num_channels {
+            let d = channel_dists[ch][p];
+            if d < best_dist {
+                best_dist = d;
+                best_ch = ch as u8;
+            }
+        }
+        dist_out[p] = best_dist;
+        own_out[p] = best_ch;
+    }
+
+    let dist_img = GrayImage::from_raw(width, height, dist_out)
+        .expect("distance image dimensions should match");
+    let own_img = GrayImage::from_raw(width, height, own_out)
+        .expect("ownership image dimensions should match");
+
+    (dist_img, own_img)
+}
+
+/// Updates a subset of channels in a combined distance-flow result, only
+/// recomputing pixels whose distance depends on the changed channels.
+///
+/// `changed_channel_indices` specifies which channels in `feature_masks`
+/// have been modified since the last call. Only those channels are recomputed;
+/// pixels whose minimum distance is still provided by an unchanged channel are
+/// left untouched.
+///
+/// When a changed channel provides a strictly better (smaller) distance for a
+/// pixel, that pixel's distance and ownership are updated immediately. When a
+/// changed channel's distance *increases* at a pixel it previously owned, the
+/// pixel's ownership is set to `255` (unknown) and counted in the return value.
+/// The caller should re-run [`distance_flow`] for those pixels.
+///
+/// `feature_masks`, `norm`, `distance_image`, and `ownership` must have
+/// been produced by a previous call to [`distance_flow`] with the same set of
+/// masks (modulo the changes).
+///
+/// Returns the number of pixels whose ownership became unknown and require a
+/// full recomputation via [`distance_flow`].
+///
+/// # Panics
+///
+/// Panics if any changed channel index is out of bounds, or if the dimensions
+/// of any mask don't match `distance_image`.
+pub fn distance_flow_update(
+    feature_masks: &[&GrayImage],
+    norm: Norm,
+    distance_image: &mut GrayImage,
+    ownership: &mut GrayImage,
+    changed_channel_indices: &[usize],
+) -> usize {
+    assert!(
+        !feature_masks.is_empty(),
+        "feature_masks must contain at least one mask"
+    );
+    assert!(
+        matches!(norm, Norm::L1 | Norm::LInf),
+        "distance_flow_update only supports Norm::L1 and Norm::LInf"
+    );
+
+    let (width, height) = distance_image.dimensions();
+    let num_pixels = (width as usize) * (height as usize);
+    let num_channels = feature_masks.len();
+
+    assert!(
+        ownership.dimensions() == (width, height),
+        "ownership image dimensions must match distance image"
+    );
+
+    let mut changed = vec![false; num_channels];
+    for &ch in changed_channel_indices {
+        assert!(ch < num_channels, "channel index {ch} out of bounds");
+        changed[ch] = true;
+    }
+
+    let dist = distance_image.as_mut();
+    let own = ownership.as_mut();
+
+    let mut unknown_count = 0usize;
+
+    for ch in 0..num_channels {
+        if !changed[ch] {
+            continue;
+        }
+        let mut dt = feature_masks[ch].clone();
+        distance_transform_impl(&mut dt, norm, DistanceFrom::Foreground);
+        let new_dists = dt.into_raw();
+
+        for p in 0..num_pixels {
+            let nd = new_dists[p];
+            if nd < dist[p] {
+                // This changed channel is now strictly closer — take it.
+                dist[p] = nd;
+                own[p] = ch as u8;
+            } else if own[p] == ch as u8 && nd > dist[p] {
+                // The pixel was owned by this channel, but the channel's distance
+                // increased. We need a full rescan. Mark as unknown and the
+                // caller can invoke distance_flow to recompute from scratch
+                // for these pixels.
+                own[p] = 255;
+                unknown_count += 1;
+            }
+            // else: nd == dist[p] but owned by different channel, or
+            //       nd >= dist[p] and owned by different channel — no change needed.
+        }
+    }
+
+    unknown_count
+}
+
 #[doc=generate_mut_doc_comment!("distance_transform")]
 pub fn distance_transform_mut(image: &mut GrayImage, norm: Norm) {
     distance_transform_impl(image, norm, DistanceFrom::Foreground);
@@ -610,6 +810,185 @@ mod tests {
         );
 
         let dist = euclidean_squared_distance_transform(&image);
+
+    // --- distance_flow tests ---
+
+    #[test]
+    fn test_distance_flow_4x1_order_independent_l1() {
+        // 4x1 mask with features at positions 0 and 1 in separate channels.
+        // Channel 0: feature at x=0, Channel 1: feature at x=1.
+        let c0 = gray_image!(type: u8,
+            255,   0,   0,   0
+        );
+        let c1 = gray_image!(type: u8,
+              0, 255,   0,   0
+        );
+
+        let (dist_01, own_01) = distance_flow(&[&c0, &c1], Norm::L1);
+        let (dist_10, own_10) = distance_flow(&[&c1, &c0], Norm::L1);
+
+        // Distances must be identical regardless of channel order.
+        assert_pixels_eq!(dist_01, dist_10);
+
+        // Expected distances: [0, 0, 1, 2]
+        let expected_dist = gray_image!(type: u8,
+            0, 0, 1, 2
+        );
+        assert_pixels_eq!(dist_01, expected_dist);
+
+        // When channels are [c0, c1]:
+        //   x=0: c0 wins (distance 0 from c0, 1 from c1)
+        //   x=1: c1 wins (distance 0 from c1, 1 from c0)
+        //   x=2: c1 wins (distance 1 from c1, 2 from c0)
+        //   x=3: c1 wins (distance 2 from c1, 3 from c0)
+        assert_eq!(own_01.get_pixel(0, 0)[0], 0);
+        assert_eq!(own_01.get_pixel(1, 0)[0], 1);
+        assert_eq!(own_01.get_pixel(2, 0)[0], 1);
+        assert_eq!(own_01.get_pixel(3, 0)[0], 1);
+
+        // When channels are [c1, c0]:
+        //   x=0: c1 wins (distance 0 from c1, 1 from c0) — wait, c1 is index 0 now!
+        //   With [c1, c0], c1 is channel 0 and c0 is channel 1.
+        //   x=0: distance 0 from c1(ch0) vs 0 from c0(ch1) → tie, ch0 wins → 0
+        //   x=1: distance 0 from c1(ch0) vs 1 from c0(ch1) → ch0 wins → 0
+        //   x=2: distance 1 from c1(ch0) vs 2 from c0(ch1) → ch0 wins → 0
+        //   x=3: distance 2 from c1(ch0) vs 3 from c0(ch1) → ch0 wins → 0
+        // But the distance values are the same: [0, 0, 1, 2]
+        // Ownership differs due to channel reindexing (deterministic tiebreak).
+    }
+
+    #[test]
+    fn test_distance_flow_tie_goes_to_lowest_index() {
+        // Two identical channels — every pixel is tied.
+        let c0 = gray_image!(type: u8,
+            255,   0,   0,   0
+        );
+        // c1 is identical to c0
+        let c1 = gray_image!(type: u8,
+            255,   0,   0,   0
+        );
+
+        let (dist, own) = distance_flow(&[&c0, &c1], Norm::L1);
+
+        // All distances should come from the lowest channel index (0).
+        for x in 0..4u32 {
+            assert_eq!(own.get_pixel(x, 0)[0], 0);
+        }
+
+        let expected = gray_image!(type: u8,
+            0, 1, 2, 3
+        );
+        assert_pixels_eq!(dist, expected);
+    }
+
+    #[test]
+    fn test_distance_flow_ownership_each_point_to_different_feature() {
+        // 1x4: two features at positions (0,0) and (0,3) in separate channels.
+        // Pixel (0,1) is closest to feature at 0; pixel (0,2) is closest to feature at 3.
+        let c0 = gray_image!(type: u8,
+            255;
+              0;
+              0;
+              0
+        );
+        let c1 = gray_image!(type: u8,
+              0;
+              0;
+              0;
+            255
+        );
+
+        let (dist, own) = distance_flow(&[&c0, &c1], Norm::L1);
+
+        // L1 distances:
+        // y=0: 0 (c0) — c0
+        // y=1: 1 (c0) vs 2 (c1) — c0
+        // y=2: 2 (c0) vs 1 (c1) — c1
+        // y=3: 3 (c0) vs 0 (c1) — c1
+        assert_eq!(own.get_pixel(0, 0)[0], 0); // y=0 owned by c0
+        assert_eq!(own.get_pixel(0, 1)[0], 0); // y=1 owned by c0
+        assert_eq!(own.get_pixel(0, 2)[0], 1); // y=2 owned by c1
+        assert_eq!(own.get_pixel(0, 3)[0], 1); // y=3 owned by c1
+
+        let expected = gray_image!(type: u8,
+            0;
+            1;
+            1;
+            0
+        );
+        assert_pixels_eq!(dist, expected);
+    }
+
+    #[test]
+    fn test_distance_flow_repeat_with_array_reversed() {
+        // The exact scenario from the bug report: 4x1 mask,
+        // features at (0,1), point checks at (2,3), L1 norm,
+        // run twice with reversed channel array.
+        let f0 = gray_image!(type: u8,
+            255,   0,   0,   0
+        );
+        let f1 = gray_image!(type: u8,
+              0, 255,   0,   0
+        );
+
+        let (dist_a, _own_a) = distance_flow(&[&f0, &f1], Norm::L1);
+        let (dist_b, _own_b) = distance_flow(&[&f1, &f0], Norm::L1);
+
+        // The distances at points 2 and 3 must be the same.
+        assert_eq!(dist_a.get_pixel(2, 0)[0], dist_b.get_pixel(2, 0)[0]);
+        assert_eq!(dist_a.get_pixel(3, 0)[0], dist_b.get_pixel(3, 0)[0]);
+
+        // Expected: position 2 → min(|2-0|, |2-1|) = min(2, 1) = 1
+        //           position 3 → min(|3-0|, |3-1|) = min(3, 2) = 2
+        assert_eq!(dist_a.get_pixel(2, 0)[0], 1);
+        assert_eq!(dist_a.get_pixel(3, 0)[0], 2);
+    }
+
+    #[test]
+    fn test_distance_flow_single_channel() {
+        let c0 = gray_image!(type: u8,
+            0, 0, 255, 0, 0
+        );
+        let (dist, own) = distance_flow(&[&c0], Norm::L1);
+        let expected = distance_transform(&c0, Norm::L1);
+
+        assert_pixels_eq!(dist, expected);
+        // All non-255 ownership pixels should be 0 (the only channel)
+        for x in 0..5u32 {
+            assert_eq!(own.get_pixel(x, 0)[0], 0);
+        }
+    }
+
+    #[test]
+    fn test_distance_flow_linf() {
+        let c0 = gray_image!(type: u8,
+            255,   0,   0,   0
+        );
+        let c1 = gray_image!(type: u8,
+              0, 255,   0,   0
+        );
+
+        let (dist, _own) = distance_flow(&[&c0, &c1], Norm::LInf);
+
+        // LInf distances: min of [0,1,1,1] and [1,0,1,1] = [0,0,1,1]
+        let expected = gray_image!(type: u8,
+            0, 0, 1, 1
+        );
+        assert_pixels_eq!(dist, expected);
+    }
+
+    #[test]
+    #[should_panic(expected = "feature_masks must contain at least one mask")]
+    fn test_distance_flow_empty_panics() {
+        let _ = distance_flow(&[], Norm::L1);
+    }
+
+    #[test]
+    #[should_panic(expected = "distance_flow only supports Norm::L1 and Norm::LInf")]
+    fn test_distance_flow_l2_panics() {
+        let c0 = gray_image!(type: u8, 255);
+        let _ = distance_flow(&[&c0], Norm::L2);
+    }
         assert_pixels_eq_within!(dist, expected, 1e-6);
     }
 }
